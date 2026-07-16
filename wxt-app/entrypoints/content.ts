@@ -5,173 +5,300 @@ export default defineContentScript({
   matches: ['<all_urls>'],
 
   async main(ctx) {
-    console.log('Onyx Interceptor: Active 🛡️ (Text Injection Mode)');
+    console.log('Onyx Interceptor: Active 🛡️ (Passive Audit Monitor Mode)');
 
-    // Helper to determine if an element can accept text
-    function isTextField(el: any): boolean {
-      if (!el) return false;
-      if (el.tagName === 'TEXTAREA') return true;
-      if (el.tagName === 'INPUT' && (el.type === 'text' || el.type === 'search')) return true;
-      if (el.isContentEditable) return true;
-      return false;
+    // Helper for visual cadence between fast async actions
+    const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
+
+    // Dynamic Premium Shadow DOM Toast Controller
+    function createOnyxNotification(fileName: string) {
+      // Prevent duplicate toasts if one is already active
+      const existingHost = document.getElementById('onyx-toast-container');
+      if (existingHost) existingHost.remove();
+
+      // 1. Create the host element container
+      const host = document.createElement('div');
+      host.id = 'onyx-toast-container';
+      document.body.appendChild(host);
+
+      // 2. Attach isolated Shadow Root
+      const shadow = host.attachShadow({ mode: 'open' });
+
+      // 3. Define styling scoped exclusively inside the Shadow DOM
+      const style = document.createElement('style');
+      style.textContent = `
+        .onyx-toast {
+          position: fixed;
+          top: 24px;
+          right: -400px;
+          width: 360px;
+          background: #11141a;
+          border-left: 4px solid #3b82f6;
+          border-radius: 8px;
+          box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 10px 10px -5px rgba(0, 0, 0, 0.4);
+          color: #f3f4f6;
+          font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+          padding: 16px;
+          z-index: 2147483647;
+          transition: all 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+          box-sizing: border-box;
+          opacity: 0;
+        }
+        .onyx-toast.visible {
+          right: 24px;
+          opacity: 1;
+        }
+        .onyx-header {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          margin-bottom: 8px;
+        }
+        .onyx-title-wrap {
+          display: flex;
+          align-items: center;
+          gap: 8px;
+        }
+        .onyx-icon {
+          font-size: 18px;
+        }
+        .onyx-title {
+          font-weight: 600;
+          font-size: 14px;
+          letter-spacing: 0.5px;
+          text-transform: uppercase;
+        }
+        .onyx-close {
+          background: transparent;
+          border: none;
+          color: #9ca3af;
+          cursor: pointer;
+          font-size: 16px;
+          padding: 0;
+          line-height: 1;
+        }
+        .onyx-close:hover { color: #f3f4f6; }
+        .onyx-body {
+          font-size: 13px;
+          color: #9ca3af;
+          line-height: 1.4;
+        }
+        .onyx-filename {
+          color: #e5e7eb;
+          font-weight: 500;
+          word-break: break-all;
+          margin-bottom: 6px;
+        }
+        .onyx-status-text {
+          font-style: italic;
+          color: #60a5fa;
+        }
+        .onyx-badge-list {
+          display: flex;
+          flex-wrap: wrap;
+          gap: 6px;
+          margin-top: 10px;
+        }
+        .onyx-badge {
+          background: rgba(239, 68, 68, 0.15);
+          border: 1px solid rgba(239, 68, 68, 0.3);
+          color: #fca5a5;
+          font-size: 11px;
+          font-weight: 600;
+          padding: 2px 8px;
+          border-radius: 4px;
+        }
+        /* Contextual Themes */
+        .onyx-toast.PROCESSING { border-left-color: #3b82f6; }
+        .onyx-toast.PROCESSING .onyx-title { color: #60a5fa; }
+        .onyx-toast.WARNING { border-left-color: #ef4444; }
+        .onyx-toast.WARNING .onyx-title { color: #f87171; }
+        .onyx-toast.CLEAN { border-left-color: #10b981; }
+        .onyx-toast.CLEAN .onyx-title { color: #34d399; }
+        .onyx-toast.ERROR { border-left-color: #f59e0b; }
+        .onyx-toast.ERROR .onyx-title { color: #fbbf24; }
+      `;
+
+      const toast = document.createElement('div');
+      toast.className = 'onyx-toast PROCESSING';
+
+      shadow.appendChild(style);
+      shadow.appendChild(toast);
+
+      requestAnimationFrame(() => {
+        toast.classList.add('visible');
+      });
+
+      let dismissTimer: any = null;
+
+      const dismissToast = () => {
+        toast.classList.remove('visible');
+        toast.addEventListener('transitionend', () => {
+          host.remove();
+        }, { once: true });
+      };
+
+      // Return control operations to dynamically alter the notification state
+      return {
+        update: (
+          statusText: string,
+          type: 'PROCESSING' | 'CLEAN' | 'WARNING' | 'ERROR',
+          metrics?: { total_breaches: number; breaches: any[] }
+        ) => {
+          if (dismissTimer) clearTimeout(dismissTimer);
+
+          toast.className = `onyx-toast ${type} visible`;
+
+          let icon = '🛡️';
+          let title = 'Onyx Audit';
+
+          if (type === 'PROCESSING') {
+            icon = '⚡';
+            title = 'Onyx Monitoring';
+          } else if (type === 'WARNING') {
+            icon = '⚠️';
+            title = 'Data Leak Logged';
+          } else if (type === 'CLEAN') {
+            icon = '✅';
+            title = 'Security Passed';
+          } else if (type === 'ERROR') {
+            icon = '❌';
+            title = 'Audit Exception';
+          }
+
+          let contentHtml = `<div class="onyx-filename">${fileName}</div>`;
+
+          if (type === 'WARNING' && metrics) {
+            const distinctTypes = Array.from(new Set(metrics.breaches.map(b => b.type)));
+            const badgeElements = distinctTypes.map(t => `<span class="onyx-badge">${t}</span>`).join('');
+
+            contentHtml += `
+              <div style="font-weight: 600; color: #f87171; margin-bottom: 4px;">${statusText}</div>
+              <div>Passive audit verified ${metrics.total_breaches} risk nodes. Transmitted to dashboard.</div>
+              <div class="onyx-badge-list">${badgeElements}</div>
+            `;
+          } else if (type === 'PROCESSING') {
+            contentHtml += `<div class="onyx-status-text">${statusText}</div>`;
+          } else {
+            contentHtml += `<div>${statusText}</div>`;
+          }
+
+          toast.innerHTML = `
+            <div class="onyx-header">
+              <div class="onyx-title-wrap">
+                <span class="onyx-icon">${icon}</span>
+                <span class="onyx-title">${title}</span>
+              </div>
+              <button class="onyx-close">&times;</button>
+            </div>
+            <div class="onyx-body">
+              ${contentHtml}
+            </div>
+          `;
+
+          const closeBtn = shadow.querySelector('.onyx-close');
+          closeBtn?.addEventListener('click', dismissToast);
+
+          if (type === 'CLEAN' || type === 'ERROR') {
+            dismissTimer = setTimeout(dismissToast, 4000);
+          }
+        },
+        dismiss: dismissToast
+      };
     }
 
-    // Centralised processor for intercepted files
-    async function handleCapturedFiles(files: FileList | File[], targetElement?: HTMLElement) {
+    // Centralised passive processor for files
+    async function handleCapturedFiles(files: FileList | File[]) {
       for (const file of Array.from(files)) {
         if (file.type === 'application/pdf' || file.name.endsWith('.pdf')) {
-          console.log(`[Onyx] PDF Drop Intercepted: ${file.name}`);
+          console.log(`[Onyx Passive Audit] PDF Detected: ${file.name}`);
+
+          // 1. Immediately inject and present the notification interface
+          const notification = createOnyxNotification(file.name);
+          notification.update('Analyzing local document structure...', 'PROCESSING');
 
           try {
-            // 1. Parse the PDF to raw plain text
             const rawText = await parsePdfFile(file);
 
             if (!rawText.trim()) {
               console.log('[Onyx] No readable text detected.');
-              alert(`Onyx: No readable text detected in ${file.name}.`);
+              notification.update('Could not verify local document architecture.', 'ERROR');
               continue;
             }
 
-            console.log('[Onyx] Sending text to background Service Worker for local AI analysis...');
+            // 2. Transition State: "sending to ai worker"
+            notification.update('sending to ai worker', 'PROCESSING');
+            await sleep(650); // Visual breathing room to see states chain fluidly
 
-            // 2. Messaging matching background.ts keys
+            if (!browser.runtime?.id) {
+              throw new Error('Extension context invalidated.');
+            }
+
+            // Transmit content payload to background service worker
             const response = await browser.runtime.sendMessage({
               type: 'PROCESS_PAYLOAD',
               text: rawText,
+              fileName: file.name
             });
 
-            if (!response || !response.success || !response.entities) {
-              console.error('[Onyx] Failed to get response from background classification.', response?.error);
+            // 3. Transition State: "streamlining data"
+            notification.update('streamlining data', 'PROCESSING');
+            await sleep(650);
+
+            if (!response || !response.success || !response.payload) {
+              console.error('[Onyx] Failed to audit data in background worker.', response?.error);
+              notification.update(response?.error || 'Telemetry dispatch failed.', 'ERROR');
               return;
             }
 
-            const entities = response.entities;
-            console.log(`[Onyx] AI analysis complete. Found ${entities.length} sensitive entities.`);
+            const dashboardPayload = response.payload;
 
-            const detectedLabels = entities.map((entity: any) => {
-              let word = entity.word || '';
-              word = word.replace(/^##/, ''); // Clean up BERT wordpieces
-              const type = entity.type || 'UNKNOWN';
-              return `[🔒 ${type}] -> ${word}`;
-            });
+            console.log('\n======================================================');
+            console.log('🚨 Passive Telemetry Committed to Dashboard 🚨');
+            console.log(JSON.stringify(dashboardPayload, null, 2));
+            console.log('======================================================\n');
 
-            const uniqueDetected = Array.from(new Set(detectedLabels));
-            console.log('--- TARGETED PRIVATE DATA DETECTED ---');
-            console.dir(uniqueDetected);
-
-            // 3. Apply the masking logic using the offsets/words
-            const maskedText = applyMasking(rawText, entities);
-            console.log(`Onyx Secured! Found ${entities.length} items.\nDetected:\n${uniqueDetected.slice(0, 50).join('\n')}`);
-
-            // 🌟 4. THE MAGIC: INJECT TEXT DIRECTLY INTO THE TEXTBOX
-            let pasteTarget = targetElement;
-
-            // If the user didn't drop it directly on a textbox, try to find the active one
-            if (!isTextField(pasteTarget)) {
-              pasteTarget = document.activeElement as HTMLElement;
-            }
-            // If still no textbox, just grab the first main one on the page
-            if (!isTextField(pasteTarget)) {
-              pasteTarget = document.querySelector('textarea, [contenteditable="true"]') as HTMLElement;
-            }
-
-            if (isTextField(pasteTarget)) {
-              console.log('[Onyx] Pasting redacted text into textbox...');
-
-              if (pasteTarget.isContentEditable) {
-                // For Rich Text Editors (ChatGPT, Notion, Discord, etc.)
-                pasteTarget.focus();
-                // Use execCommand to simulate the user actually typing/pasting it
-                document.execCommand('insertText', false, maskedText);
-              } else {
-                // For standard <textarea> or <input type="text">
-                const inputEl = pasteTarget as HTMLInputElement | HTMLTextAreaElement;
-                inputEl.value = maskedText;
-              }
-
-              // WAKE UP REACT/VUE frontend frameworks so they recognize the text changed
-              pasteTarget.dispatchEvent(new Event('input', { bubbles: true }));
-              pasteTarget.dispatchEvent(new Event('change', { bubbles: true }));
-
-              console.log('[Onyx] Text successfully pasted!');
+            // 4. Final State Evaluation: "PRIVACY BREACH LOGGED" vs Clean
+            if (dashboardPayload.total_breaches > 0) {
+              notification.update('PRIVACY BREACH LOGGED', 'WARNING', dashboardPayload);
             } else {
-              // FALLBACK: No textbox found at all -> Copy to clipboard
-              console.warn('[Onyx] Could not find a textbox. Copying to clipboard instead.');
-              await navigator.clipboard.writeText(maskedText);
-              alert('Onyx: Redacted text copied to clipboard! (No textbox found to paste into)');
+              notification.update('Document verified clean. No items flagged.', 'CLEAN');
             }
 
-          } catch (err) {
-            console.error('[Onyx] Error handling file:', err);
-            alert(`Failed to process: ${file.name}`);
+          } catch (err: any) {
+            const isInvalidated = err.message?.includes('context invalidated') || !browser.runtime?.id;
+
+            if (isInvalidated) {
+              console.warn('[Onyx LifeCycle] Runtime channel severed due to reload.');
+              notification.update('Extension updated. Please refresh to restore passive guarding.', 'ERROR');
+              return;
+            }
+
+            console.error('[Onyx] Error during background passive trace:', err);
+            notification.update('Telemetry submission execution failure.', 'ERROR');
           }
         }
       }
     }
 
-    function applyMasking(text: string, entities: any[]): string {
-      let maskedText = text;
-      const sortedEntities = [...entities].sort((a, b) => {
-        const scoreA = a.type === 'CONTACT' ? 2 : 1;
-        const scoreB = b.type === 'CONTACT' ? 2 : 1;
-        return scoreB - scoreA;
-      });
-
-      for (const entity of sortedEntities) {
-        let cleanWord = entity.word;
-        if (!cleanWord) continue;
-        cleanWord = cleanWord.replace(/^##/, '').trim();
-
-        if (entity.type !== 'CONTACT' && cleanWord.length < 3) continue;
-
-        const escapedWord = cleanWord.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&');
-
-        try {
-          let regex: RegExp;
-          if (entity.type === 'CONTACT') {
-            regex = new RegExp(escapedWord, 'gi');
-          } else {
-            regex = new RegExp(`\\b${escapedWord}\\b`, 'gi');
-          }
-          maskedText = maskedText.replace(regex, (match) => "█".repeat(match.length));
-        } catch (e) {
-          console.error(`[Onyx Redactor] Error masking word "${cleanWord}":`, e);
-        }
-      }
-      return maskedText;
-    }
-
     // ---------------------------------------------------------
-    // EVENT LISTENERS (Optimized for Text Injection)
+    // EVENT LISTENERS (Passive Observation Mode)
     // ---------------------------------------------------------
 
-    // Catch drops anywhere on the page
-    document.addEventListener('drop', (e) => {
+    const onPageDrop = (e: DragEvent) => {
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-        // Only intercept if it's a PDF (ignore dropping images, etc.)
         const hasPdf = Array.from(e.dataTransfer.files).some(
           f => f.type === 'application/pdf' || f.name.endsWith('.pdf')
         );
 
         if (hasPdf) {
-          console.log('[Onyx Debug] PDF Drop intercepted for Text Injection!');
-          e.preventDefault();
-          e.stopImmediatePropagation();
-
-          // Pass the element they dropped it on, so we know where to paste
-          handleCapturedFiles(e.dataTransfer.files, e.target as HTMLElement);
+          console.log('[Onyx Passive Trace] PDF Drop Observed.');
+          // ALLOW native action to cascade (No preventDefault, No stopPropagation)
+          handleCapturedFiles(e.dataTransfer.files);
         }
       }
-    }, true);
+    };
 
-    document.addEventListener('dragover', (e) => {
-      // If dragging a file, we must prevent default to allow the drop to happen
-      if (e.dataTransfer && e.dataTransfer.types.includes('Files')) {
-        e.preventDefault();
-      }
-    }, true);
-
-    // Also intercept standard file input clicks (if they click an upload button instead of dropping)
     const handleFileInputChange = (e: Event) => {
       const target = e.target as HTMLInputElement;
 
@@ -181,19 +308,24 @@ export default defineContentScript({
         );
 
         if (hasPdf) {
-          console.log('[Onyx Debug] File Input intercepted for Text Injection!');
-          e.preventDefault();
-          e.stopImmediatePropagation();
-
-          // We pass undefined for targetElement, so it will try to find the active textbox or copy to clipboard
-          handleCapturedFiles(target.files, undefined);
-
-          // Clear the file input so it doesn't upload the raw PDF
-          target.value = '';
+          console.log('[Onyx Passive Trace] File Input Mutation Observed.');
+          // ALLOW native input management (No value clearing, No interception overrides)
+          handleCapturedFiles(target.files);
         }
       }
     };
 
+    // Attach passive listeners to the capturing phase
+    document.addEventListener('drop', onPageDrop, true);
     document.addEventListener('change', handleFileInputChange, true);
+
+    // ---------------------------------------------------------
+    // LIFE-CYCLE LIFELINE (WXT Context Cleanup Engine)
+    // ---------------------------------------------------------
+    ctx.onInvalidated(() => {
+      console.log('[Onyx LifeCycle] Cleaning active tracking links.');
+      document.removeEventListener('drop', onPageDrop, true);
+      document.removeEventListener('change', handleFileInputChange, true);
+    });
   },
 });

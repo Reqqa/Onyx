@@ -145,6 +145,25 @@ const RULES: DetectorRule[] = [
     risk: "MEDIUM",
   },
 
+
+  // Add these to your RULES array in classifier.ts
+  {
+    type: "LOCATION",
+    subtype: "street_address",
+    // Matches common address patterns: 123 Main St, 456 Avenue, etc.
+    regex: /\b\d{1,5}\s+[A-Z][a-z\s]+(?:Street|St|Avenue|Ave|Road|Rd|Drive|Dr|Boulevard|Blvd|Lane|Ln|Court|Ct|Circle|Pl|Place)[,.]?\s*[A-Z][a-z]+[,.]?\s*[A-Z]{2,3}\b/gi,
+    confidence: 0.85,
+    risk: "HIGH",
+  },
+  {
+    type: "CONFIDENTIAL",
+    subtype: "confidential_marker",
+    // Catches markers like "GPA: 3.8", "Confidential: True", "Restricted Access"
+    regex: /\b(?:GPA|grade point|internal\s+(?:code|id|project)|confidential|restricted|secret|private)\b[:\s]*([0-9.]+|[\w-]+)/gi,
+    confidence: 0.85,
+    risk: "MEDIUM",
+  },
+
   // ===========================
   // MALAYSIAN NRIC
   // ===========================
@@ -348,6 +367,8 @@ const RULES: DetectorRule[] = [
     regex: /\b(API_KEY|TOKEN|SECRET|PASSWORD)\s*=\s*["'][^"']+["']/gi,
     confidence: 0.95,
     risk: "CRITICAL",
+
+
   },
 ];
 
@@ -630,7 +651,7 @@ export async function classifyPrompt(
   // 6. Build summary
   const summary = {
     pii: mergedEntities.filter((e) =>
-      ["EMAIL", "PHONE", "PERSON", "LOCATION"].includes(e.type),
+      ["EMAIL", "PHONE", "PERSON", "LOCATION", "CONFIDENTIAL"].includes(e.type),
     ).length,
     secrets: mergedEntities.filter((e) => e.type === "SECRET").length,
     financial: mergedEntities.filter((e) => e.type === "FINANCIAL").length,

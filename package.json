@@ -1,0 +1,11 @@
+{
+  "name": "onyx-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "npx concurrently -n \"extension,dashboard\" -c \"cyan,magenta\" \"cd wxt-app && npm run dev\" \"cd wxt-dashboard && npm run dev\""
+  },
+  "devDependencies": {
+    "concurrently": "^8.2.2"
+  }
+}
