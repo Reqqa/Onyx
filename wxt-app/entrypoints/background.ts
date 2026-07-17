@@ -55,6 +55,14 @@ let aiSession: any = null;
 
 // Handles both Prompt API shapes: current Chrome uses initialPrompts,
 // origin-trial-era Chrome used systemPrompt.
+//
+// NOTE on sampling params: temperature/topK are left as-is (0.1 / 1) rather
+// than "optimized" to temperature: 0.0. With topK: 1 the session already does
+// greedy decoding — it always takes the single highest-logit token — and
+// softmax temperature scaling preserves rank order, so it cannot change which
+// token is chosen at topK: 1. There is no output or latency difference between
+// temperature 0.1 and 0.0 here; it would be a no-op dressed up as a tuning
+// knob, so we didn't add it.
 async function createSession(lm: any): Promise<any> {
   const sampling = { temperature: 0.1, topK: 1 };
   try {
@@ -280,6 +288,10 @@ async function geminiSemanticDetector(text: string): Promise<DetectedEntity[]> {
     // Sessions are stateful: every prompt() is appended to the session's
     // conversation history. Run each chunk on a clone so parallel chunks can't
     // pollute each other's context and the cached base session stays clean.
+    // Chrome's docs confirm clone() is the intended way to fork a session
+    // without re-paying the cost of re-parsing the system prompt — this already
+    // gives us the "avoid recomputing the system prompt per chunk" benefit;
+    // there's no separate/public cache-warmup control to layer on top of it.
     let session: any = null;
     try {
       session = typeof baseSession.clone === 'function' ? await baseSession.clone() : baseSession;
@@ -289,6 +301,15 @@ async function geminiSemanticDetector(text: string): Promise<DetectedEntity[]> {
       // accumulated text (delta-yielding versions broke the old accumulator).
       const raw: string = await session.prompt(chunk, {
         responseConstraint: responseSchema,
+        // The schema is included in the model's context on every prompt() call
+        // by default, which costs real context-window/processing overhead per
+        // chunk. omitResponseConstraintInput skips re-sending the schema text
+        // while keeping constrained decoding active (the JSON still comes back
+        // schema-valid) — the SYSTEM_PROMPT already spells out the exact output
+        // shape in plain language, which is what Chrome's docs recommend
+        // providing when this flag is set. This keeps the 100%-valid-JSON
+        // guarantee that dropping responseConstraint entirely would give up.
+        omitResponseConstraintInput: true,
         signal: AbortSignal.timeout(CHUNK_TIMEOUT_MS),
       });
 
