@@ -459,14 +459,15 @@ function detectHighEntropySecrets(
   const secrets: DetectedEntity[] = [];
   const ENTROPY_THRESHOLD = 4.5;
   const MIN_LENGTH = 20;
-  // Use a regex to split text into tokens (alphanumeric + some punctuation)
-  const tokens = text.match(/\S+/g) || [];
   const existingIntervals = existingEntities.map((e) => ({
     start: e.start,
     end: e.end,
   }));
 
-  for (const token of tokens) {
+  // matchAll gives each token's true position — indexOf-based relocation
+  // misplaced repeated tokens onto the first occurrence.
+  for (const match of text.matchAll(/\S+/g)) {
+    const token = match[0];
     // Skip short tokens
     if (token.length < MIN_LENGTH) continue;
     // Skip tokens that are mostly digits or have low entropy (e.g., numbers)
@@ -475,10 +476,7 @@ function detectHighEntropySecrets(
     const entropy = calculateEntropy(token);
     if (entropy < ENTROPY_THRESHOLD) continue;
 
-    // Find the token position in the original text
-    const index = text.indexOf(token);
-    if (index === -1) continue;
-    const start = index;
+    const start = match.index!;
     const end = start + token.length;
 
     // Check if this interval overlaps with any existing entity

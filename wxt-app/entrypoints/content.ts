@@ -1,11 +1,22 @@
 import { parsePdfFile } from '../utils/parser';
 import { browser } from 'wxt/browser';
+import {
+  getActiveSiteAdapter,
+  readComposerText,
+  isEventInComposer,
+  isSendButtonClick,
+} from '../utils/sites';
+import { openDecisionModal, ModalIssue, UserDecision } from '../utils/decisionModal';
 
 export default defineContentScript({
   matches: ['<all_urls>'],
 
   async main(ctx) {
-    console.log('Onyx Interceptor: Active 🛡️ (Passive Audit Monitor Mode)');
+    console.log('Onyx Interceptor: Active 🛡️ (Real-Time Send Interception + Passive Audit)');
+
+    // Findings from PDFs attached on this page, keyed by file name.
+    // Merged into the send-time analysis so the modal warns about attachments too.
+    const pendingAttachments = new Map<string, { total_breaches: number; breaches: any[] }>();
 
     // Helper for visual cadence between fast async actions
     const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
@@ -253,6 +264,12 @@ export default defineContentScript({
 
             const dashboardPayload = response.payload;
 
+            // Remember these findings so the send-time modal can warn about the attachment
+            pendingAttachments.set(file.name, {
+              total_breaches: dashboardPayload.total_breaches,
+              breaches: dashboardPayload.breaches || [],
+            });
+
             console.log('\n======================================================');
             console.log('🚨 Passive Telemetry Committed to Dashboard 🚨');
             console.log(JSON.stringify(dashboardPayload, null, 2));
@@ -320,12 +337,149 @@ export default defineContentScript({
     document.addEventListener('change', handleFileInputChange, true);
 
     // ---------------------------------------------------------
+    // REAL-TIME SEND INTERCEPTION (Active Governance Mode)
+    // ---------------------------------------------------------
+    // Blocks the send action on supported AI tools, analyzes the prompt
+    // (plus any attached PDFs) on-device, and asks the user to decide
+    // when risk is MEDIUM or above. Every decision is logged to Supabase.
+
+    const adapter = getActiveSiteAdapter();
+    let bypassNextSend = false; // set when Onyx itself re-triggers an approved send
+    let interceptionInFlight = false;
+
+    /** Re-trigger the original send after approval, without re-intercepting. */
+    const triggerApprovedSend = () => {
+      bypassNextSend = true;
+      const button = adapter?.getSendButton();
+      if (button) {
+        button.click();
+      } else {
+        console.warn('[Onyx Intercept] Send button not found; user must press send again.');
+        bypassNextSend = false;
+      }
+      // Safety: never leave the bypass latch stuck open
+      setTimeout(() => { bypassNextSend = false; }, 1500);
+    };
+
+    const logDecision = async (recordId: string | null, action: UserDecision) => {
+      if (!recordId) return;
+      try {
+        await browser.runtime.sendMessage({ type: 'LOG_DECISION', recordId, action });
+      } catch (err) {
+        console.error('[Onyx Intercept] Failed to log decision:', err);
+      }
+    };
+
+    const runInterceptionFlow = async () => {
+      if (!adapter) return;
+      interceptionInFlight = true;
+
+      const promptText = readComposerText(adapter);
+      const fileFindings = Array.from(pendingAttachments.entries()).map(([fileName, data]) => ({
+        fileName,
+        breaches: data.breaches,
+      }));
+
+      const modal = openDecisionModal();
+
+      try {
+        const response = await browser.runtime.sendMessage({
+          type: 'ANALYZE_PROMPT',
+          text: promptText,
+          fileFindings,
+        });
+
+        if (!response?.success) {
+          console.error('[Onyx Intercept] Analysis failed; failing open.', response?.error);
+          modal.dismiss();
+          triggerApprovedSend();
+          return;
+        }
+
+        const issues: ModalIssue[] = response.issues || [];
+        const riskLevel: string = response.riskLevel || 'LOW';
+
+        if (riskLevel === 'LOW' || issues.length === 0) {
+          // Frictionless path: clean prompt sails through automatically
+          console.log('[Onyx Intercept] Prompt clean (LOW risk). Auto-allowing send.');
+          modal.dismiss();
+          triggerApprovedSend();
+          return;
+        }
+
+        const decision = await modal.showResults(riskLevel, issues);
+        console.log(`[Onyx Intercept] User decision: ${decision}`);
+        await logDecision(response.recordId, decision);
+
+        if (decision === 'send_anyway') {
+          pendingAttachments.clear();
+          triggerApprovedSend();
+        } else if (decision === 'modify') {
+          adapter.getComposer()?.focus();
+        } else {
+          pendingAttachments.clear();
+        }
+      } catch (err) {
+        console.error('[Onyx Intercept] Flow error; failing open to avoid data loss:', err);
+        modal.dismiss();
+        triggerApprovedSend();
+      } finally {
+        interceptionInFlight = false;
+      }
+    };
+
+    const shouldIntercept = (): boolean => {
+      if (!adapter || interceptionInFlight) return false;
+      const promptText = readComposerText(adapter).trim();
+      return promptText.length > 0 || pendingAttachments.size > 0;
+    };
+
+    const onSendClick = (e: MouseEvent) => {
+      if (!adapter) return;
+      if (bypassNextSend) {
+        bypassNextSend = false;
+        return;
+      }
+      if (!isSendButtonClick(adapter, e.target)) return;
+      if (!shouldIntercept()) return;
+
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      console.log('[Onyx Intercept] Send button click intercepted.');
+      runInterceptionFlow();
+    };
+
+    const onComposerKeydown = (e: KeyboardEvent) => {
+      if (!adapter) return;
+      if (bypassNextSend) return; // approved sends go via button click, keep Enter free
+      if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+      if (!isEventInComposer(adapter, e.target)) return;
+      if (!shouldIntercept()) return;
+
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      console.log('[Onyx Intercept] Enter-to-send intercepted.');
+      runInterceptionFlow();
+    };
+
+    if (adapter) {
+      console.log(`[Onyx Intercept] Active governance enabled for: ${adapter.name}`);
+      document.addEventListener('click', onSendClick, true);
+      document.addEventListener('keydown', onComposerKeydown, true);
+    }
+
+    // ---------------------------------------------------------
     // LIFE-CYCLE LIFELINE (WXT Context Cleanup Engine)
     // ---------------------------------------------------------
     ctx.onInvalidated(() => {
       console.log('[Onyx LifeCycle] Cleaning active tracking links.');
       document.removeEventListener('drop', onPageDrop, true);
       document.removeEventListener('change', handleFileInputChange, true);
+      if (adapter) {
+        document.removeEventListener('click', onSendClick, true);
+        document.removeEventListener('keydown', onComposerKeydown, true);
+      }
+      document.getElementById('onyx-decision-host')?.remove();
     });
   },
 });

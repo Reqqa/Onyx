@@ -47,7 +47,26 @@ const responseSchema = {
   }
 };
 
+// Cached BASE session — holds only the system prompt, never user chunks.
+// Per-chunk work runs on clone()s so the cache stays pristine (sessions are
+// stateful: every prompt() appends to the session's conversation history).
+// Module-level cache dies with the MV3 service worker; getSession() recreates lazily.
 let aiSession: any = null;
+
+// Handles both Prompt API shapes: current Chrome uses initialPrompts,
+// origin-trial-era Chrome used systemPrompt.
+async function createSession(lm: any): Promise<any> {
+  const sampling = { temperature: 0.1, topK: 1 };
+  try {
+    return await lm.create({
+      ...sampling,
+      initialPrompts: [{ role: 'system', content: SYSTEM_PROMPT }],
+    });
+  } catch (err) {
+    console.warn('[Onyx Flow] -> initialPrompts create failed, retrying with legacy systemPrompt shape...', err);
+    return await lm.create({ ...sampling, systemPrompt: SYSTEM_PROMPT });
+  }
+}
 
 /**
  * Defensive utility that normalizes variations in local LLM object/array outputs
@@ -133,11 +152,7 @@ async function getSession() {
     }
 
     console.log('[Onyx Flow] -> Creating new Gemini Nano session with system prompt...');
-    aiSession = await lm.create({
-      systemPrompt: SYSTEM_PROMPT,
-      temperature: 0.1,
-      topK: 1,
-    });
+    aiSession = await createSession(lm);
 
     console.log('[Onyx Flow] -> Gemini Nano session successfully created and cached.');
     return aiSession;
@@ -164,28 +179,37 @@ async function processInBatches<T, R>(
 }
 
 /**
- * FIXED: Sentence-aware text chunking
- * Splits on sentence boundaries (. ! ?) to avoid fragmenting addresses and multi-word entities
+ * Sentence-aware text chunking with a one-sentence overlap.
+ * Splits on sentence boundaries (. ! ?) to avoid fragmenting addresses and
+ * multi-word entities; the previous sentence is carried into the next chunk so
+ * an entity that straddles a chunk boundary is still seen whole by one chunk.
+ * Chunks are only fed to the model — entity offsets are derived from the
+ * original text afterwards, so overlap/trimming here can't corrupt positions.
  */
-function chunkTextBySentence(text: string, maxChunkChars: number = 3500): string[] {
+function chunkTextBySentence(
+  text: string,
+  maxChunkChars: number = 3500,
+  maxOverlapChars: number = 300,
+): string[] {
   const sentenceRegex = /[^.!?]+[.!?]+(\s|$)/g;
   const sentences = text.match(sentenceRegex) || [text];
 
   const chunks: string[] = [];
   let currentChunk = '';
+  let previousSentence = '';
 
   for (const sentence of sentences) {
-    if ((currentChunk + sentence).length > maxChunkChars) {
-      if (currentChunk) {
-        chunks.push(currentChunk.trim());
-      }
-      currentChunk = sentence;
+    if (currentChunk && (currentChunk + sentence).length > maxChunkChars) {
+      chunks.push(currentChunk.trim());
+      const overlap = previousSentence.length <= maxOverlapChars ? previousSentence : '';
+      currentChunk = overlap + sentence;
     } else {
       currentChunk += sentence;
     }
+    previousSentence = sentence;
   }
 
-  if (currentChunk) {
+  if (currentChunk.trim()) {
     chunks.push(currentChunk.trim());
   }
 
@@ -217,87 +241,271 @@ function getCleanDestination(messageDest?: string, senderUrl?: string): string {
   }
 }
 
-// Gemini Nano streaming detector with improved text chunking
+// Per-chunk hard deadline so one hung on-device prompt can't stall a whole batch wave
+const CHUNK_TIMEOUT_MS = 30_000;
+// Safety cap for pathological model output (e.g. a single common word as an entity)
+const MAX_OCCURRENCES_PER_ENTITY = 50;
+
+function findAllOccurrences(haystack: string, needle: string): number[] {
+  const positions: number[] = [];
+  let idx = haystack.indexOf(needle);
+  while (idx !== -1 && positions.length < MAX_OCCURRENCES_PER_ENTITY) {
+    positions.push(idx);
+    idx = haystack.indexOf(needle, idx + 1);
+  }
+  return positions;
+}
+
+// Gemini Nano semantic detector: chunk → extract per chunk on session clones →
+// aggregate unique entity texts → locate every occurrence in the ORIGINAL text.
 async function geminiSemanticDetector(text: string): Promise<DetectedEntity[]> {
   console.log('[Onyx Flow] -> geminiSemanticDetector() triggered with total text length:', text.length);
 
-  const session = await getSession();
-  if (!session) {
+  const baseSession = await getSession();
+  if (!baseSession) {
     console.warn('[Onyx Flow] -> No session available. Skipping semantic detector.');
     return [];
   }
 
-  // FIXED: Use sentence-aware chunking instead of fixed character splits
   const chunks = chunkTextBySentence(text, 3500);
 
   const BATCH_SIZE = 3;
   console.log(`[Onyx Flow] -> Text split into ${chunks.length} processing chunks (sentence-aware). Executing in parallel batches of ${BATCH_SIZE}...`);
 
-  // Process chunks concurrently in small controlled waves
-  const resultsArray = await processInBatches(chunks, BATCH_SIZE, async (chunk, c) => {
-    // Calculate global offset for this chunk
-    let globalOffset = 0;
-    for (let i = 0; i < c; i++) {
-      globalOffset += chunks[i].length;
-    }
+  let failedChunks = 0;
 
+  const resultsArray = await processInBatches(chunks, BATCH_SIZE, async (chunk, c) => {
     console.log(`[Onyx Flow] -> [Batch Wave] Starting chunk ${c + 1}/${chunks.length} (Size: ${chunk.length} chars)`);
 
+    // Sessions are stateful: every prompt() is appended to the session's
+    // conversation history. Run each chunk on a clone so parallel chunks can't
+    // pollute each other's context and the cached base session stays clean.
+    let session: any = null;
     try {
-      const stream = await session.promptStreaming(chunk, {
-        responseConstraint: responseSchema
+      session = typeof baseSession.clone === 'function' ? await baseSession.clone() : baseSession;
+
+      // prompt() instead of promptStreaming(): we only consume the final JSON,
+      // and Chrome versions disagree on whether stream chunks are deltas or
+      // accumulated text (delta-yielding versions broke the old accumulator).
+      const raw: string = await session.prompt(chunk, {
+        responseConstraint: responseSchema,
+        signal: AbortSignal.timeout(CHUNK_TIMEOUT_MS),
       });
 
-      let fullResponse = '';
-      for await (const chunkToken of stream) {
-        fullResponse = chunkToken;
-        console.log(`[Onyx Flow] -> [Chunk ${c + 1}/${chunks.length} Stream -> ${fullResponse.length} chars written]`);
-      }
-
-      const parsed = safeParseJSONArray(fullResponse);
+      const parsed = safeParseJSONArray(raw);
       console.log(`[Onyx Flow] -> Parsed object successfully for chunk ${c + 1}. Elements count:`, parsed.length);
-
-      return parsed.map((entity: any, index: number) => {
-        const entityText = entity.text || '';
-        const localIndex = chunk.indexOf(entityText);
-        const startIndex = localIndex !== -1 ? globalOffset + localIndex : text.indexOf(entityText);
-
-        console.log(`[Onyx Flow] --> Entity [${index}]: "${entityText}" [${entity.type}] verified at global index: ${startIndex}`);
-
-        return {
-          text: entityText,
-          word: entityText,
-          type: entity.type || 'CONFIDENTIAL',
-          subtype: entity.subtype || 'semantic_fallback',
-          confidence: 0.9,
-          start: startIndex !== -1 ? startIndex : 0,
-          end: startIndex !== -1 ? startIndex + entityText.length : 0,
-          source: 'semantic' as const,
-          risk: entity.risk || 'MEDIUM'
-        };
-      });
+      return parsed;
     } catch (err) {
-      console.error(`[Onyx Background] Gemini Nano semantic fallback error on chunk ${c + 1}:`, err);
+      failedChunks++;
+      console.error(`[Onyx Background] Gemini Nano semantic error on chunk ${c + 1}/${chunks.length}:`, err);
+      // A dead base session (e.g. worker resumed after device sleep) fails every
+      // clone/prompt — drop the cache so the next run recreates it.
+      if (err instanceof DOMException && err.name === 'InvalidStateError') {
+        aiSession = null;
+      }
       return []; // Recover gracefully so the remaining chunk promises don't drop out
+    } finally {
+      if (session && session !== baseSession) {
+        session.destroy?.();
+      }
     }
   });
 
-  // Flatten our array of array results down into the single aggregate list
-  const allMappedEntities = resultsArray.flat();
+  if (failedChunks > 0) {
+    console.warn(`[Onyx Flow] -> ${failedChunks}/${chunks.length} chunks failed — semantic coverage is incomplete; regex-layer findings are unaffected.`);
+  }
 
-  // Deduplication by text value to avoid reporting the same entity twice
-  const seen = new Set<string>();
-  const deduplicatedEntities = allMappedEntities.filter((entity) => {
-    if (seen.has(entity.text)) {
-      return false;
+  // Aggregate to unique entity texts (highest risk wins on conflict). Overlap
+  // chunks and repeated values collapse here.
+  const byText = new Map<string, any>();
+  for (const entity of resultsArray.flat()) {
+    const entityText = typeof entity?.text === 'string' ? entity.text.trim() : '';
+    if (entityText.length < 2) continue;
+    const prev = byText.get(entityText);
+    if (!prev || (SEVERITY_ORDER[entity.risk] ?? 0) > (SEVERITY_ORDER[prev.risk] ?? 0)) {
+      byText.set(entityText, entity);
     }
-    seen.add(entity.text);
-    return true;
-  });
+  }
 
-  console.log('[Onyx Flow] -> Batched geminiSemanticDetector execution finished successfully.');
-  console.log(`[Onyx Flow] -> Chunk aggregation completed. Total entities detected: ${allMappedEntities.length} (deduplicated: ${deduplicatedEntities.length})`);
-  return deduplicatedEntities;
+  // Locate every occurrence in the original text so start/end are exact for
+  // redaction — chunk offsets are never trusted (chunks are trimmed/overlapped).
+  // Texts not found verbatim are dropped: the extraction contract requires
+  // verbatim spans, so a miss means the model paraphrased or hallucinated.
+  const mapped: DetectedEntity[] = [];
+  for (const [entityText, entity] of byText) {
+    const positions = findAllOccurrences(text, entityText);
+    if (positions.length === 0) {
+      console.warn(`[Onyx Flow] -> Dropping non-verbatim entity "${entityText.slice(0, 60)}" (not found in source text).`);
+      continue;
+    }
+    for (const start of positions) {
+      mapped.push({
+        text: entityText,
+        word: entityText,
+        type: entity.type || 'CONFIDENTIAL',
+        subtype: entity.subtype || 'semantic_fallback',
+        confidence: 0.9,
+        start,
+        end: start + entityText.length,
+        source: 'semantic' as const,
+        risk: entity.risk || 'MEDIUM',
+      });
+    }
+  }
+
+  console.log(`[Onyx Flow] -> geminiSemanticDetector finished. Unique entities: ${byText.size}, mapped occurrences: ${mapped.length}.`);
+  return mapped;
+}
+
+// ============================================================
+// PROMPT INTERCEPTION SUPPORT
+// ============================================================
+
+const RECOMMENDATIONS: Record<string, string> = {
+  EMAIL: 'Replace with an [EMAIL] placeholder before sending.',
+  PHONE: 'Replace with a [PHONE] placeholder before sending.',
+  IDENTIFIER: 'Remove the national ID; use [PERSON_ID] instead.',
+  FINANCIAL: 'Mask financial figures with [METRIC_VALUE] placeholders.',
+  SECRET: 'Never share credentials with AI tools. Remove and rotate this secret.',
+  SOURCE_CODE: 'Remove the code block; describe the logic in plain words instead.',
+  LOCATION: 'Remove the address or generalize it to city level.',
+  PERSON: 'Refer to the person by role instead of real name.',
+  ORGANIZATION: 'Use [COMPANY] placeholders for organization names.',
+  CONFIDENTIAL: 'Remove internal or confidential details before sending.',
+  LEGAL: 'Remove legal document references before sending.',
+};
+
+const SEVERITY_ORDER: Record<string, number> = { LOW: 0, MEDIUM: 1, HIGH: 2, CRITICAL: 3 };
+
+interface InterceptIssue {
+  type: string;
+  severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  text: string;
+  recommendation: string;
+  file?: string;
+}
+
+function entityToIssue(entity: any, file?: string): InterceptIssue {
+  const type = entity.type || 'CONFIDENTIAL';
+  const label = entity.subtype && entity.subtype !== 'semantic_fallback'
+    ? `${type} · ${String(entity.subtype).replace(/_/g, ' ')}`
+    : type;
+  return {
+    type: label,
+    severity: (entity.risk as InterceptIssue['severity']) || 'MEDIUM',
+    text: entity.word || entity.text || '(pattern match)',
+    recommendation: RECOMMENDATIONS[type] || 'Review and remove sensitive content before sending.',
+    ...(file ? { file } : {}),
+  };
+}
+
+function overallRisk(issues: InterceptIssue[]): string {
+  let highest = 'LOW';
+  for (const issue of issues) {
+    if ((SEVERITY_ORDER[issue.severity] ?? 0) > (SEVERITY_ORDER[highest] ?? 0)) {
+      highest = issue.severity;
+    }
+  }
+  return highest;
+}
+
+async function getConfiguredUserId(): Promise<string> {
+  try {
+    const stored = await browser.storage.sync.get('onyx_user_id');
+    const userId = (stored as Record<string, unknown>)?.onyx_user_id;
+    return typeof userId === 'string' && userId ? userId : 'demo-user@onyx.dev';
+  } catch {
+    return 'demo-user@onyx.dev';
+  }
+}
+
+async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: any) => void) {
+  try {
+    const text: string = message.text || '';
+    const fileFindings: Array<{ fileName: string; breaches: any[] }> = message.fileFindings || [];
+
+    // 1. On-device classification of the prompt text (regex + Gemini Nano)
+    const result = text.trim()
+      ? await runLocalClassification(text, 'STANDARD')
+      : { entities: [] as any[] };
+
+    const issues: InterceptIssue[] = (result.entities || []).map((e: any) => entityToIssue(e));
+
+    // 2. Merge findings from previously attached PDFs
+    for (const finding of fileFindings) {
+      for (const breach of finding.breaches || []) {
+        issues.push(entityToIssue(breach, finding.fileName));
+      }
+    }
+
+    // Sort most severe first, as the modal renders top-down
+    issues.sort((a, b) => (SEVERITY_ORDER[b.severity] ?? 0) - (SEVERITY_ORDER[a.severity] ?? 0));
+
+    const riskLevel = overallRisk(issues);
+    const tabUrl = sender.tab?.url || sender.url;
+    const sourceTool = getCleanDestination(undefined, tabUrl);
+    const userId = await getConfiguredUserId();
+
+    // 3. Persist the interception record BEFORE the user decides (immutable audit trail)
+    let recordId: string | null = null;
+    try {
+      const { data, error } = await supabase
+        .from('prompt_interceptions')
+        .insert([{
+          user_id: userId,
+          source_tool: sourceTool,
+          prompt_excerpt: text.slice(0, 500),
+          prompt_length: text.length,
+          file_names: fileFindings.map((f) => f.fileName),
+          detected_issues: issues,
+          total_issues: issues.length,
+          risk_classification: riskLevel,
+          user_action: riskLevel === 'LOW' ? 'auto_allowed' : null,
+          is_blocked: false,
+          ...(riskLevel === 'LOW' ? { decision_at: new Date().toISOString() } : {}),
+        }])
+        .select('id')
+        .single();
+
+      if (error) {
+        console.error('[Onyx DB Error] Interception log failed:', error.message);
+      } else {
+        recordId = data?.id ?? null;
+      }
+    } catch (dbErr) {
+      console.error('[Onyx DB Exception] Interception write failed:', dbErr);
+    }
+
+    sendResponse({ success: true, riskLevel, issues, recordId });
+  } catch (err) {
+    console.error('[Onyx Background] ANALYZE_PROMPT error:', err);
+    sendResponse({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
+async function handleLogDecision(message: any, sendResponse: (r: any) => void) {
+  try {
+    const { recordId, action } = message;
+    const { error } = await supabase
+      .from('prompt_interceptions')
+      .update({
+        user_action: action,
+        is_blocked: action === 'cancel',
+        decision_at: new Date().toISOString(),
+      })
+      .eq('id', recordId);
+
+    if (error) {
+      console.error('[Onyx DB Error] Decision log failed:', error.message);
+      sendResponse({ success: false, error: error.message });
+    } else {
+      console.log(`[Onyx DB] Decision "${action}" logged for record ${recordId}.`);
+      sendResponse({ success: true });
+    }
+  } catch (err) {
+    console.error('[Onyx Background] LOG_DECISION error:', err);
+    sendResponse({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
 }
 
 export default defineBackground(() => {
@@ -309,6 +517,16 @@ export default defineBackground(() => {
   console.log('[Onyx Flow] -> Adding runtime onMessage listener...');
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
     console.log(`[Onyx Flow] -> Message received via runtime listener. Action Type: "${message?.type}"`);
+
+    if (message.type === 'ANALYZE_PROMPT') {
+      handleAnalyzePrompt(message, sender, sendResponse);
+      return true; // async response
+    }
+
+    if (message.type === 'LOG_DECISION') {
+      handleLogDecision(message, sendResponse);
+      return true; // async response
+    }
 
     if (message.type === 'PROCESS_PAYLOAD') {
       console.log('[Onyx Background] Payload received – calling classifier...');
