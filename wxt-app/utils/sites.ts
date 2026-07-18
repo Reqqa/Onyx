@@ -1,13 +1,13 @@
 // utils/sites.ts
 // Per-site adapters for AI chat tools: how to find the prompt composer,
-// read its text, and locate the send button so Onyx can re-trigger an
-// approved send after interception.
+// read its text, locate the send button, and detect active file attachments.
 
 export interface SiteAdapter {
   name: string;
   matches: (hostname: string) => boolean;
   getComposer: () => HTMLElement | null;
   getSendButton: () => HTMLElement | null;
+  hasActiveFileAttachments: () => boolean;
 }
 
 function queryFirst(selectors: string[]): HTMLElement | null {
@@ -30,6 +30,19 @@ const ADAPTERS: SiteAdapter[] = [
         'button[data-testid="composer-send-button"]',
         'button[aria-label*="Send" i]',
       ]),
+    hasActiveFileAttachments: () =>
+      !!queryFirst([
+        // Modern Pill Containers
+        'div[data-testid="file-attachment"]',
+        '[class*="file-attachment"]',
+        '[data-testid*="attachment"]',
+        // Fallback Buttons
+        'button[aria-label*="Remove file" i]',
+        'button[aria-label*="Remove image" i]',
+        'button[aria-label*="Remove document" i]',
+        'button[aria-label*="Remove attachment" i]',
+        'button[aria-label*="Remove" i]'
+      ]),
   },
   {
     name: 'Claude',
@@ -37,6 +50,15 @@ const ADAPTERS: SiteAdapter[] = [
     getComposer: () =>
       queryFirst(['div[contenteditable="true"].ProseMirror', 'div[contenteditable="true"]']),
     getSendButton: () => queryFirst(['button[aria-label*="Send" i]', 'button[type="submit"]']),
+    hasActiveFileAttachments: () =>
+      !!queryFirst([
+        // Modern Pill Containers & Structural elements
+        'div[class*="attachment"]',
+        '.attachment-card',
+        // Buttons
+        'button[aria-label*="Remove" i]',
+        'button[aria-label*="Delete" i]'
+      ]),
   },
   {
     name: 'Gemini',
@@ -44,12 +66,35 @@ const ADAPTERS: SiteAdapter[] = [
     getComposer: () => queryFirst(['rich-textarea .ql-editor', '.ql-editor[contenteditable="true"]']),
     getSendButton: () =>
       queryFirst(['button[aria-label*="Send" i]', 'button.send-button', '.send-button-container button']),
+    hasActiveFileAttachments: () =>
+      !!queryFirst([
+        // Chips and Wrappers
+        'mat-chip',
+        'gmat-chip',
+        'div[class*="attachment"]',
+        'div[class*="file-preview"]',
+        // Buttons
+        'button[aria-label*="Remove file" i]',
+        'button[aria-label*="Remove image" i]',
+        'button[data-test-id="remove-file-button"]',
+        'button[aria-label*="Remove" i]'
+      ]),
   },
   {
     name: 'DeepSeek',
     matches: (h) => h.includes('deepseek.com'),
     getComposer: () => queryFirst(['#chat-input', 'textarea']),
     getSendButton: () => queryFirst(['div[role="button"][aria-disabled]', 'button[type="submit"]']),
+    hasActiveFileAttachments: () =>
+      !!queryFirst([
+        // UI Containers
+        'div[class*="file-item"]',
+        'div[class*="upload-item"]',
+        '.file-item-delete',
+        '.ds-icon--close',
+        // Buttons
+        'button[aria-label*="Remove" i]'
+      ]),
   },
   {
     // Local demo pages (test harness) — any plain textarea + submit button
@@ -58,6 +103,8 @@ const ADAPTERS: SiteAdapter[] = [
     getComposer: () => queryFirst(['textarea', 'div[contenteditable="true"]', 'input[type="text"]']),
     getSendButton: () =>
       queryFirst(['button[type="submit"]', 'button[aria-label*="Send" i]', 'form button']),
+    hasActiveFileAttachments: () =>
+      !!queryFirst(['.attachment', '[class*="attachment"]', 'button[aria-label*="Remove" i]']),
   },
 ];
 

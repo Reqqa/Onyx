@@ -1,3 +1,4 @@
+// content.ts
 import { browser } from 'wxt/browser';
 import {
   getActiveSiteAdapter,
@@ -122,14 +123,10 @@ export default defineContentScript({
     }
 
     const onPageDrop = (e: DragEvent) => {
-      console.log('[Onyx Debug] Drop event intercepted!');
       if (e.dataTransfer?.files) {
-        console.log('[Onyx Debug] Files found:', e.dataTransfer.files.length);
         Array.from(e.dataTransfer.files).forEach(f => {
-          console.log('[Onyx Debug] File detected:', f.name, f.type);
           if (f.type === 'application/pdf' || f.name.endsWith('.pdf')) {
             currentFiles.set(f.name, f);
-            console.log('[Onyx Debug] PDF added to map!');
           }
         });
       }
@@ -150,12 +147,8 @@ export default defineContentScript({
     document.addEventListener('change', handleFileInputChange, true);
 
     const adapter = getActiveSiteAdapter();
-
-    // ✅ IMPROVED: Use a Set to track approved sends by timestamp
-    // This prevents the bypass from being consumed before the actual send
     const approvedSendTimestamps = new Set<number>();
 
-    // --- FIX 1: Focus Lock Layer ---
     const handleFocusLock = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
       if (target.closest('#onyx-decision-host')) {
@@ -164,19 +157,15 @@ export default defineContentScript({
     };
     document.addEventListener('mousedown', handleFocusLock, true);
 
-    // --- FIX 2: Human-in-the-Loop Release Architecture ---
     const triggerApprovedSend = () => {
       const approvalTimestamp = Date.now();
       approvedSendTimestamps.add(approvalTimestamp);
-      console.log(`[Onyx] Send approved (timestamp: ${approvalTimestamp}). User has 8 seconds to click send.`);
+      console.log(`[Onyx] Send approved (timestamp: ${approvalTimestamp}).`);
 
-      const composer = adapter?.getComposer() as HTMLElement;
-      if (composer) {
-        composer.focus();
-        composer.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
-      }
+      console.log(`[Onyx] Yielding to native action to bypass AI anti-bot protection.`);
+      const toast = createOnyxNotification('Ready to Send');
+      toast.update('Approval granted. Please press Enter or click Send again.', 'CLEAN');
 
-      // 8-Second Safety decay window
       setTimeout(() => {
         if (approvedSendTimestamps.has(approvalTimestamp)) {
           console.log(`[Onyx] Approval window expired for timestamp ${approvalTimestamp}. Re-arming governance.`);
@@ -195,6 +184,12 @@ export default defineContentScript({
 
     const runInterceptionFlow = async () => {
       if (!adapter || interceptionInFlight) return;
+
+      if (currentFiles.size > 0 && adapter.hasActiveFileAttachments && !adapter.hasActiveFileAttachments()) {
+        console.log('[Onyx Pre-flight] No active file attachments found in DOM. Clearing ghost files.');
+        currentFiles.clear();
+      }
+
       interceptionInFlight = true;
 
       const modal = openDecisionModal();
@@ -206,17 +201,25 @@ export default defineContentScript({
         for (const file of filesToScan) {
           const arrayBuffer = await file.arrayBuffer();
 
+          const uint8 = new Uint8Array(arrayBuffer);
+          let binary = '';
+          const chunkSize = 8192;
+          for (let i = 0; i < uint8.length; i += chunkSize) {
+            binary += String.fromCharCode(...uint8.subarray(i, i + chunkSize));
+          }
+          const base64Data = btoa(binary);
+
           const fileResponse = await Promise.race([
             browser.runtime.sendMessage({
               type: 'PARSE_AND_PROCESS_PDF',
               fileName: file.name,
-              fileData: Array.from(new Uint8Array(arrayBuffer))
+              base64Data: base64Data
             }),
             new Promise((_, reject) =>
-              setTimeout(() => reject(new Error('File processing timeout')), 45000)
+              setTimeout(() => reject(new Error('File processing timeout')), 240000)
             )
           ]).catch(err => {
-            console.warn('[Onyx] File processing timeout:', err.message);
+            console.error('[Onyx] CRITICAL: File processing failed or timed out:', err.message);
             return null;
           });
 
@@ -231,6 +234,11 @@ export default defineContentScript({
             total_breaches: fileResponse.payload.total_breaches
           });
         }
+        console.log('[Onyx Debug] Final Payload to Background:', {
+          promptTextLength: promptText.length,
+          promptTextValue: promptText,
+          fileFindings: fileFindings
+        });
 
         const response = await Promise.race([
           browser.runtime.sendMessage({
@@ -239,26 +247,37 @@ export default defineContentScript({
             fileFindings
           }),
           new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('Analysis timeout')), 30000)
+            setTimeout(() => reject(new Error('Analysis timeout')), 240000)
           )
         ]).catch(err => {
-          console.warn('[Onyx] Analysis timeout, allowing send:', err.message);
+          // FIX: Improved error logging to catch WXT disconnects
+          console.error('[Onyx] CRITICAL: Message channel collapsed or timed out. Error:', err);
           return null;
         });
 
+        // FIX: Isolated failure states from legitimate "LOW risk" approvals
         if (!response) {
-          console.log('[Onyx] No response from background, allowing send');
+          console.error('[Onyx] Received undefined/null response. Channel closed early or WXT reloaded.');
           modal.dismiss();
           triggerApprovedSend();
           return;
         }
 
-        if (!response.success || response.riskLevel === 'LOW') {
+        if (!response.success) {
+          console.error('[Onyx] Background script reported a failure:', response.error || 'Unknown error');
           modal.dismiss();
           triggerApprovedSend();
           return;
         }
 
+        if (response.riskLevel === 'LOW') {
+          console.log('[Onyx] Risk is LOW. Approving naturally.');
+          modal.dismiss();
+          triggerApprovedSend();
+          return;
+        }
+
+        // If we reach here, response.success is true AND riskLevel is > LOW
         const decision = await modal.showResults(response.riskLevel, response.issues);
         await logDecision(response.recordId, decision);
 
@@ -278,8 +297,7 @@ export default defineContentScript({
       }
     };
 
-    // --- FIX 3: Unified Early Lifecycle Frame Interceptor ---
-    const sendLifecycleEvents = ['pointerdown', 'mousedown', 'click'];
+    const sendLifecycleEvents = ['pointerdown', 'mousedown', 'mouseup', 'click'];
 
     const handleSendLifecycle = (e: Event) => {
       if (!adapter) return;
@@ -290,22 +308,18 @@ export default defineContentScript({
 
       if (!isSend) return;
 
-      // ✅ IMPROVED: Check if this send event is within an approved window
       if (approvedSendTimestamps.size > 0) {
-        console.log(`[Onyx Debug] Send event detected during approved window. Allowing. Event type: ${e.type}`);
-
-        // Clear all approved sends on actual click (let it go through)
         if (e.type === 'click') {
           console.log('[Onyx Debug] Click confirmed - clearing approval window');
-          approvedSendTimestamps.clear();
+          setTimeout(() => {
+            approvedSendTimestamps.clear();
+            currentFiles.clear();
+          }, 50);
         }
-
-        return; // DON'T BLOCK - let event propagate
+        return;
       }
 
-      // If no approval and analysis is in flight, block it
       if (interceptionInFlight) {
-        console.log(`[Onyx] Blocking ${e.type} - analysis in flight`);
         e.preventDefault();
         e.stopImmediatePropagation();
         return;
@@ -318,7 +332,7 @@ export default defineContentScript({
       e.preventDefault();
       e.stopImmediatePropagation();
 
-      if (e.type === 'pointerdown') {
+      if (e.type === 'pointerdown' || e.type === 'click') {
         runInterceptionFlow();
       }
     };
@@ -326,13 +340,11 @@ export default defineContentScript({
     const onComposerKeydown = (e: KeyboardEvent) => {
       if (!adapter) return;
 
-      // ✅ IMPROVED: Check if this key event is within an approved window
       if (e.key === 'Enter' && !e.shiftKey && approvedSendTimestamps.size > 0) {
         console.log('[Onyx Debug] Enter key pressed during approved window. Allowing.');
-
-        // Clear approval on actual press
         approvedSendTimestamps.clear();
-        return; // DON'T BLOCK
+        currentFiles.clear();
+        return;
       }
 
       if (interceptionInFlight) {
@@ -361,7 +373,6 @@ export default defineContentScript({
       document.addEventListener('keydown', onComposerKeydown, true);
     }
 
-    // --- Clean Environment Unregistration Layer ---
     ctx.onInvalidated(() => {
       document.removeEventListener('drop', onPageDrop, true);
       document.removeEventListener('change', handleFileInputChange, true);
@@ -371,8 +382,6 @@ export default defineContentScript({
         sendLifecycleEvents.forEach(type => document.removeEventListener(type, handleSendLifecycle, true));
         document.removeEventListener('keydown', onComposerKeydown, true);
       }
-      document.getElementById('onyx-decision-host')?.remove();
-      document.getElementById('onyx-toast-container')?.remove();
     });
-  },
+  }
 });
