@@ -4,6 +4,7 @@ import { useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { useDashboardData } from '@/hooks/useDashboardData';
 import { useInterceptionFilters } from '@/hooks/useInterceptionFilters';
+import { useBreachFilters } from '@/hooks/useBreachFilters';
 import { OverviewBand } from '@/components/OverviewBand';
 import { EmptyState } from '@/components/EmptyState';
 import { ErrorBanner } from '@/components/ErrorBanner';
@@ -27,9 +28,8 @@ function TabCount({ value }: { value: number }) {
 export default function Home() {
   const [tab, setTab] = useState<DashboardView>('interceptions');
   const { breaches, interceptions, loading, error, stats, fetchAll, flashIds } = useDashboardData();
-  // Interceptions filter state is lifted here so it survives tab switches; the
-  // list is its only consumer.
-  const filters = useInterceptionFilters();
+  const interceptionFilters = useInterceptionFilters();
+  const breachFilters = useBreachFilters();
 
   const initialLoading = loading && interceptions.length === 0 && breaches.length === 0;
 
@@ -84,7 +84,15 @@ export default function Home() {
         <OverviewBand stats={stats} />
 
         {/* Row 2 — display-only overview of the active tab's full dataset. */}
-        <OverviewCharts tab={tab} interceptions={interceptions} breaches={breaches} />
+        <OverviewCharts
+          tab={tab}
+          interceptions={interceptions}
+          breaches={breaches}
+          interceptionRange={interceptionFilters.range}
+          interceptionRangeKey={interceptionFilters.rangeKey}
+          breachRange={breachFilters.range}
+          breachRangeKey={breachFilters.rangeKey}
+        />
 
         {/* Row 3 — segmented tab bar + the active section's toolbar + table. */}
         <Tabs value={tab} onValueChange={(v: string) => setTab(v as DashboardView)} className="gap-4">
@@ -121,7 +129,7 @@ export default function Home() {
             ) : interceptions.length === 0 ? (
               <EmptyState text="No prompts intercepted yet. Type a risky prompt in ChatGPT / Claude / Gemini with the extension running." />
             ) : (
-              <InterceptionList interceptions={interceptions} flashIds={flashIds} filters={filters} />
+              <InterceptionList interceptions={interceptions} flashIds={flashIds} filters={interceptionFilters} />
             )}
           </TabsContent>
 
@@ -131,7 +139,7 @@ export default function Home() {
             ) : breaches.length === 0 ? (
               <EmptyState text="No breaches detected yet." />
             ) : (
-              <BreachList breaches={breaches} flashIds={flashIds} />
+              <BreachList breaches={breaches} flashIds={flashIds} filters={breachFilters} />
             )}
           </TabsContent>
         </Tabs>

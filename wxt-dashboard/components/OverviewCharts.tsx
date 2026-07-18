@@ -13,6 +13,8 @@ import {
   YAxis,
 } from 'recharts';
 import type { PromptInterception, PrivacyBreachLog } from '@/lib/types';
+import type { DateRange } from '@/lib/filters';
+import type { RangeKey } from '@/lib/timeRange';
 import { Card } from '@/components/ui/card';
 import {
   ChartContainer,
@@ -21,13 +23,6 @@ import {
   type ChartConfig,
 } from '@/components/ui/chart';
 
-// Overview row: three small display-only panels computed live from the FULL
-// loaded dataset for the ACTIVE tab (interceptions or breaches) — posture, not
-// a filtered view. Always full-strength; no selection state or interactivity.
-// The three panel shapes are parameterized (risk bars / status donut / activity
-// histogram) so both datasets reuse the same cards and styling.
-
-// Severity fills — same hues as lib/badges riskBar (tailwind 500 steps).
 const RISK_COLORS: Record<string, string> = {
   CRITICAL: '#ef4444',
   HIGH: '#f97316',
@@ -35,14 +30,11 @@ const RISK_COLORS: Record<string, string> = {
   LOW: '#10b981',
 };
 
-// Breach status fills — same semantics as lib/badges (breach red, clean green).
 const STATUS_COLORS = {
   BREACH_DETECTED: '#ef4444',
   CLEAN: '#10b981',
 } as const;
 
-// Action fills — same hue families as lib/badges actionBadge. Ordered so the
-// red (Sent Anyway) segment never sits beside the emerald (Auto-Allowed) one.
 const ACTION_SERIES: { key: string; label: string; color: string }[] = [
   { key: 'auto_allowed', label: 'Auto-Allowed', color: '#10b981' },
   { key: 'modify', label: 'Modified', color: '#0ea5e9' },
@@ -52,24 +44,31 @@ const ACTION_SERIES: { key: string; label: string; color: string }[] = [
 ];
 
 const RISK_ORDER = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'] as const;
-// Breaches only carry three tiers — no CRITICAL.
 const BREACH_RISK_ORDER = ['HIGH', 'MEDIUM', 'LOW'] as const;
-const DAYS = 14;
 const DAY_MS = 86_400_000;
+const HOUR_MS = 3_600_000;
 
 type RiskDatum = { label: string; count: number; fill: string };
 type DonutDatum = { key: string; label: string; value: number; color: string };
-type ActivityDatum = { day: string; count: number };
+type ActivityDatum = { label: string; count: number };
 
-// Real timestamps bucketed by local day, last 14 days incl. today.
-function bucketByDay<T>(rows: T[], getDate: (row: T) => string): ActivityDatum[] {
+function inRange(iso: string, range?: DateRange): boolean {
+  if (!range) return true;
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return false;
+  if (range.from !== null && t < range.from) return false;
+  if (range.to !== null && t > range.to) return false;
+  return true;
+}
+
+function bucketByDay<T>(rows: T[], getDate: (row: T) => string, days: number): ActivityDatum[] {
   const start = new Date();
   start.setHours(0, 0, 0, 0);
-  const startMs = start.getTime() - (DAYS - 1) * DAY_MS;
-  const buckets: ActivityDatum[] = Array.from({ length: DAYS }, (_, i) => {
+  const startMs = start.getTime() - (days - 1) * DAY_MS;
+  const buckets: ActivityDatum[] = Array.from({ length: days }, (_, i) => {
     const d = new Date(startMs + i * DAY_MS);
     return {
-      day: d.toLocaleDateString(undefined, { month: 'short', day: '2-digit' }),
+      label: d.toLocaleDateString(undefined, { month: 'short', day: '2-digit' }),
       count: 0,
     };
   });
@@ -77,9 +76,76 @@ function bucketByDay<T>(rows: T[], getDate: (row: T) => string): ActivityDatum[]
     const t = new Date(getDate(r));
     t.setHours(0, 0, 0, 0);
     const idx = Math.round((t.getTime() - startMs) / DAY_MS);
-    if (idx >= 0 && idx < DAYS) buckets[idx].count += 1;
+    if (idx >= 0 && idx < days) buckets[idx].count += 1;
   }
   return buckets;
+}
+
+function bucketByHour<T>(rows: T[], getDate: (row: T) => string): ActivityDatum[] {
+  const start = new Date();
+  start.setMinutes(0, 0, 0);
+  const startMs = start.getTime() - 23 * HOUR_MS;
+  const buckets: ActivityDatum[] = Array.from({ length: 24 }, (_, i) => {
+    const d = new Date(startMs + i * HOUR_MS);
+    return {
+      label: d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }),
+      count: 0,
+    };
+  });
+  for (const r of rows) {
+    const t = new Date(getDate(r));
+    t.setMinutes(0, 0, 0);
+    const idx = Math.round((t.getTime() - startMs) / HOUR_MS);
+    if (idx >= 0 && idx < 24) buckets[idx].count += 1;
+  }
+  return buckets;
+}
+
+function bucketByWeek<T>(rows: T[], getDate: (row: T) => string, weeks: number): ActivityDatum[] {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  const day = start.getDay();
+  const diff = start.getDate() - day;
+  start.setDate(diff);
+  const startMs = start.getTime() - (weeks - 1) * 7 * DAY_MS;
+  const buckets: ActivityDatum[] = Array.from({ length: weeks }, (_, i) => {
+    const d = new Date(startMs + i * 7 * DAY_MS);
+    const dEnd = new Date(d);
+    dEnd.setDate(dEnd.getDate() + 6);
+    return {
+      label: `${d.toLocaleDateString(undefined, { month: 'short', day: '2-digit' })}–${dEnd.toLocaleDateString(undefined, { month: 'short', day: '2-digit' })}`,
+      count: 0,
+    };
+  });
+  for (const r of rows) {
+    const t = new Date(getDate(r));
+    t.setHours(0, 0, 0, 0);
+    const weekIdx = Math.floor((t.getTime() - startMs) / (7 * DAY_MS));
+    if (weekIdx >= 0 && weekIdx < weeks) buckets[weekIdx].count += 1;
+  }
+  return buckets;
+}
+
+function getRangeCaption(rangeKey: RangeKey | undefined, range?: DateRange): string {
+  switch (rangeKey) {
+    case '1h':
+      return 'last hour';
+    case 'today':
+      return 'today';
+    case '7d':
+      return 'last 7 days';
+    case '30d':
+      return 'last 30 days';
+    case 'custom':
+      if (range && range.from !== null && range.to !== null) {
+        const fromDate = new Date(range.from);
+        const toDate = new Date(range.to);
+        return `${fromDate.toLocaleDateString(undefined, { month: 'short', day: '2-digit' })}–${toDate.toLocaleDateString(undefined, { month: 'short', day: '2-digit' })}`;
+      }
+      return 'custom range';
+    default:
+      return 'last 14 days';
+  }
 }
 
 function ChartPanel({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
@@ -96,7 +162,6 @@ function ChartPanel({ title, hint, children }: { title: string; hint?: string; c
   );
 }
 
-// Horizontal severity/risk-tier breakdown with a static legend.
 function RiskBarPanel({ title, data, valueLabel }: { title: string; data: RiskDatum[]; valueLabel: string }) {
   const config = { count: { label: valueLabel } } satisfies ChartConfig;
   return (
@@ -134,8 +199,6 @@ function RiskBarPanel({ title, data, valueLabel }: { title: string; data: RiskDa
   );
 }
 
-// Donut with a static legend; center label = total. Legend lists every series
-// (including zero-count ones); the arc only draws slices with a value.
 function DonutPanel({
   title,
   data,
@@ -191,16 +254,15 @@ function DonutPanel({
   );
 }
 
-// Per-day count, last 14 days — bars only, non-interactive.
-function ActivityPanel({ data, valueLabel }: { data: ActivityDatum[]; valueLabel: string }) {
+function ActivityPanel({ data, valueLabel, hint }: { data: ActivityDatum[]; valueLabel: string; hint: string }) {
   const config = { count: { label: valueLabel, color: 'var(--primary)' } } satisfies ChartConfig;
   return (
-    <ChartPanel title="Activity" hint="last 14 days">
+    <ChartPanel title="Activity" hint={hint}>
       <ChartContainer config={config} className="aspect-auto h-28 w-full">
         <BarChart data={data} margin={{ top: 4, right: 4, bottom: 0, left: 4 }}>
           <CartesianGrid vertical={false} strokeOpacity={0.4} />
           <XAxis
-            dataKey="day"
+            dataKey="label"
             tickLine={false}
             axisLine={false}
             tick={{ fontSize: 9 }}
@@ -220,49 +282,96 @@ export function OverviewCharts({
   tab,
   interceptions,
   breaches,
+  interceptionRange,
+  interceptionRangeKey,
+  breachRange,
+  breachRangeKey,
 }: {
   tab: 'interceptions' | 'breaches';
   interceptions: PromptInterception[];
   breaches: PrivacyBreachLog[];
+  interceptionRange?: DateRange;
+  interceptionRangeKey: RangeKey;
+  breachRange?: DateRange;
+  breachRangeKey: RangeKey;
 }) {
-  // Both datasets are derived unconditionally (cheap) so realtime inserts on
-  // either table keep flowing into whichever chart set is visible.
+  const rangeFiltered = tab === 'breaches' ? breachRange : interceptionRange;
+  const rangeKeyFiltered = tab === 'breaches' ? breachRangeKey : interceptionRangeKey;
+
+  const filteredInterceptions = useMemo(
+    () => interceptions.filter((r) => inRange(r.created_at, interceptionRange)),
+    [interceptions, interceptionRange]
+  );
+
+  const filteredBreaches = useMemo(
+    () => breaches.filter((b) => inRange(b.timestamp, breachRange)),
+    [breaches, breachRange]
+  );
+
   const interceptionRisk = useMemo<RiskDatum[]>(
     () =>
       RISK_ORDER.map((risk) => ({
         label: risk,
-        count: interceptions.filter((r) => r.risk_classification === risk).length,
+        count: filteredInterceptions.filter((r) => r.risk_classification === risk).length,
         fill: RISK_COLORS[risk],
       })),
-    [interceptions]
+    [filteredInterceptions]
   );
+
   const interceptionAction = useMemo<DonutDatum[]>(
     () =>
       ACTION_SERIES.map((s) => ({
         ...s,
-        value: interceptions.filter((r) => (r.user_action ?? 'pending') === s.key).length,
+        value: filteredInterceptions.filter((r) => (r.user_action ?? 'pending') === s.key).length,
       })),
-    [interceptions]
+    [filteredInterceptions]
   );
-  const interceptionActivity = useMemo(() => bucketByDay(interceptions, (r) => r.created_at), [interceptions]);
+
+  const interceptionActivity = useMemo(() => {
+    if (interceptionRangeKey === '1h') return bucketByHour(filteredInterceptions, (r) => r.created_at);
+    if (interceptionRangeKey === 'today') return bucketByDay(filteredInterceptions, (r) => r.created_at, 1);
+    if (interceptionRangeKey === '7d') return bucketByDay(filteredInterceptions, (r) => r.created_at, 7);
+    if (interceptionRangeKey === '30d') return bucketByDay(filteredInterceptions, (r) => r.created_at, 30);
+    if (interceptionRangeKey === 'custom' && interceptionRange && interceptionRange.from !== null && interceptionRange.to !== null) {
+      const spanMs = interceptionRange.to - interceptionRange.from;
+      const spanDays = Math.ceil(spanMs / DAY_MS);
+      if (spanDays > 60) return bucketByWeek(filteredInterceptions, (r) => r.created_at, Math.ceil(spanDays / 7));
+      return bucketByDay(filteredInterceptions, (r) => r.created_at, spanDays);
+    }
+    return bucketByDay(filteredInterceptions, (r) => r.created_at, 14);
+  }, [filteredInterceptions, interceptionRangeKey, interceptionRange]);
 
   const breachRisk = useMemo<RiskDatum[]>(
     () =>
       BREACH_RISK_ORDER.map((risk) => ({
         label: risk,
-        count: breaches.filter((b) => b.risk_score === risk).length,
+        count: filteredBreaches.filter((b) => b.risk_score === risk).length,
         fill: RISK_COLORS[risk],
       })),
-    [breaches]
+    [filteredBreaches]
   );
+
   const breachStatus = useMemo<DonutDatum[]>(
     () => [
-      { key: 'BREACH_DETECTED', label: 'Breach Detected', color: STATUS_COLORS.BREACH_DETECTED, value: breaches.filter((b) => b.status === 'BREACH_DETECTED').length },
-      { key: 'CLEAN', label: 'Clean', color: STATUS_COLORS.CLEAN, value: breaches.filter((b) => b.status === 'CLEAN').length },
+      { key: 'BREACH_DETECTED', label: 'Breach Detected', color: STATUS_COLORS.BREACH_DETECTED, value: filteredBreaches.filter((b) => b.status === 'BREACH_DETECTED').length },
+      { key: 'CLEAN', label: 'Clean', color: STATUS_COLORS.CLEAN, value: filteredBreaches.filter((b) => b.status === 'CLEAN').length },
     ],
-    [breaches]
+    [filteredBreaches]
   );
-  const breachActivity = useMemo(() => bucketByDay(breaches, (b) => b.timestamp), [breaches]);
+
+  const breachActivity = useMemo(() => {
+    if (breachRangeKey === '1h') return bucketByHour(filteredBreaches, (b) => b.timestamp);
+    if (breachRangeKey === 'today') return bucketByDay(filteredBreaches, (b) => b.timestamp, 1);
+    if (breachRangeKey === '7d') return bucketByDay(filteredBreaches, (b) => b.timestamp, 7);
+    if (breachRangeKey === '30d') return bucketByDay(filteredBreaches, (b) => b.timestamp, 30);
+    if (breachRangeKey === 'custom' && breachRange && breachRange.from !== null && breachRange.to !== null) {
+      const spanMs = breachRange.to - breachRange.from;
+      const spanDays = Math.ceil(spanMs / DAY_MS);
+      if (spanDays > 60) return bucketByWeek(filteredBreaches, (b) => b.timestamp, Math.ceil(spanDays / 7));
+      return bucketByDay(filteredBreaches, (b) => b.timestamp, spanDays);
+    }
+    return bucketByDay(filteredBreaches, (b) => b.timestamp, 14);
+  }, [filteredBreaches, breachRangeKey, breachRange]);
 
   const view =
     tab === 'breaches'
@@ -273,7 +382,7 @@ export function OverviewCharts({
           donutTitle: 'Breach Status',
           donutData: breachStatus,
           activityData: breachActivity,
-          total: breaches.length,
+          total: filteredBreaches.length,
           valueLabel: 'Breaches',
         }
       : {
@@ -283,20 +392,23 @@ export function OverviewCharts({
           donutTitle: 'Action Breakdown',
           donutData: interceptionAction,
           activityData: interceptionActivity,
-          total: interceptions.length,
+          total: filteredInterceptions.length,
           valueLabel: 'Interceptions',
         };
 
+  const rangeCaption = getRangeCaption(rangeKeyFiltered !== 'all' ? rangeKeyFiltered : undefined, rangeFiltered);
+  const scopeLabel = rangeKeyFiltered !== 'all' ? `${view.scope} · ${rangeCaption}` : view.scope;
+
   return (
-    <section aria-label={`Overview charts — ${view.scope}`} className="space-y-2">
+    <section aria-label={`Overview charts — ${scopeLabel}`} className="space-y-2">
       <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-muted-foreground">
         Overview <span className="text-muted-foreground/40">·</span>{' '}
-        <span className="text-foreground/80">{view.scope}</span>
+        <span className="text-foreground/80">{scopeLabel}</span>
       </p>
       <div className="grid gap-3 md:grid-cols-3">
         <RiskBarPanel title={view.riskTitle} data={view.riskData} valueLabel={view.valueLabel} />
         <DonutPanel title={view.donutTitle} data={view.donutData} total={view.total} valueLabel={view.valueLabel} />
-        <ActivityPanel data={view.activityData} valueLabel={view.valueLabel} />
+        <ActivityPanel data={view.activityData} valueLabel={view.valueLabel} hint={rangeCaption} />
       </div>
     </section>
   );

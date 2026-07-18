@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PrivacyBreachLog } from '@/lib/types';
+import type { BreachFilterState } from '@/hooks/useBreachFilters';
 import { riskBar } from '@/lib/badges';
 import { Badge } from '@/components/ui/badge';
 import {
@@ -20,7 +21,6 @@ import { ResultSummary } from '@/components/ResultSummary';
 import { NoMatches } from '@/components/NoMatches';
 import { filterBreaches } from '@/lib/filters';
 import { sortByRiskDesc, type SortMode } from '@/lib/sort';
-import { computeRange, isRangeActive, rangeLabel, type RangeKey } from '@/lib/timeRange';
 
 const DEFAULT_PAGE_SIZE = 10;
 
@@ -54,94 +54,61 @@ function shortTime(iso: string): string {
 export function BreachList({
   breaches,
   flashIds,
+  filters,
 }: {
   breaches: PrivacyBreachLog[];
   flashIds: Set<string | number>;
+  filters: BreachFilterState;
 }) {
-  const [query, setQuery] = useState('');
-  const [status, setStatus] = useState('all');
-  const [risk, setRisk] = useState('all');
-  const [sort, setSort] = useState<SortMode>('newest');
-  const [rangeKey, setRangeKey] = useState<RangeKey>('all');
-  const [customFrom, setCustomFrom] = useState('');
-  const [customTo, setCustomTo] = useState('');
-
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const isInitialRef = useRef(true);
 
-  const rangeActive = isRangeActive(rangeKey, customFrom, customTo);
-  const anyActive =
-    rangeActive || query.trim() !== '' || status !== 'all' || risk !== 'all';
-
-  const range = useMemo(
-    () => computeRange(rangeKey, customFrom, customTo),
-    [rangeKey, customFrom, customTo]
-  );
-
   const filtered = useMemo(
-    () => filterBreaches(breaches, { query, status, risk, range }),
-    [breaches, query, status, risk, range]
+    () => filterBreaches(breaches, { query: filters.query, status: filters.status, risk: filters.risk, range: filters.range }),
+    [breaches, filters.query, filters.status, filters.risk, filters.range]
   );
 
-  // Sort AFTER filtering, before the pagination slice.
   const sorted = useMemo(
-    () => (sort === 'risk' ? sortByRiskDesc(filtered, (r) => r.risk_score) : filtered),
-    [filtered, sort]
+    () => (filters.sort === 'risk' ? sortByRiskDesc(filtered, (r) => r.risk_score) : filtered),
+    [filtered, filters.sort]
   );
 
-  // Any filter / sort / range / search / page-size change resets to page 1.
   useEffect(() => {
     if (isInitialRef.current) {
       isInitialRef.current = false;
       return;
     }
     setPage(1);
-  }, [query, status, risk, sort, rangeKey, customFrom, customTo, pageSize]);
+  }, [filters.query, filters.status, filters.risk, filters.sort, filters.rangeKey, filters.customFrom, filters.customTo, pageSize]);
 
   const pageCount = Math.max(1, Math.ceil(sorted.length / pageSize));
   const clampedPage = Math.min(Math.max(1, page), pageCount);
   const shown = sorted.slice((clampedPage - 1) * pageSize, clampedPage * pageSize);
 
-  const activeParts: string[] = [];
-  if (rangeActive) activeParts.push(rangeLabel(rangeKey, customFrom, customTo));
-  if (status !== 'all') activeParts.push(STATUS_OPTIONS.find((o) => o.value === status)?.label ?? status);
-  if (risk !== 'all') activeParts.push(risk);
-  if (query.trim()) activeParts.push(`“${query.trim()}”`);
-
-  function clearFilters() {
-    setQuery('');
-    setStatus('all');
-    setRisk('all');
-    setRangeKey('all');
-    setCustomFrom('');
-    setCustomTo('');
-  }
-
   return (
     <div>
-      {/* Single quiet toolbar row: search + compact dropdowns. */}
       <div className="mb-2 flex flex-wrap items-center gap-2">
         <div className="min-w-44 flex-1">
           <SearchInput
             id="breach-search"
             label="Search breach log"
             placeholder="Search file or destination…"
-            value={query}
-            onChange={setQuery}
+            value={filters.query}
+            onChange={filters.setQuery}
           />
         </div>
         <TimeRangeSelect
-          value={rangeKey}
-          onChange={setRangeKey}
-          customFrom={customFrom}
-          customTo={customTo}
-          onCustomFrom={setCustomFrom}
-          onCustomTo={setCustomTo}
+          value={filters.rangeKey}
+          onChange={filters.setRangeKey}
+          customFrom={filters.customFrom}
+          customTo={filters.customTo}
+          onCustomFrom={filters.setCustomFrom}
+          onCustomTo={filters.setCustomTo}
         />
-        <FilterSelect label="Status" value={status} options={STATUS_OPTIONS} onChange={setStatus} />
-        <FilterSelect label="Risk" value={risk} options={RISK_OPTIONS} onChange={setRisk} />
-        <FilterSelect label="Sort" value={sort} options={SORT_OPTIONS} onChange={(v) => setSort(v as SortMode)} />
+        <FilterSelect label="Status" value={filters.status} options={STATUS_OPTIONS} onChange={filters.setStatus} />
+        <FilterSelect label="Risk" value={filters.risk} options={RISK_OPTIONS} onChange={filters.setRisk} />
+        <FilterSelect label="Sort" value={filters.sort} options={SORT_OPTIONS} onChange={(v) => filters.setSort(v as SortMode)} />
       </div>
 
       <div className="mb-2">
@@ -149,14 +116,14 @@ export function BreachList({
           filteredCount={filtered.length}
           totalCount={breaches.length}
           noun="breaches"
-          filtersActive={anyActive}
-          activeParts={activeParts}
-          onClear={clearFilters}
+          filtersActive={filters.anyActive}
+          activeParts={filters.activeParts}
+          onClear={filters.clearFilters}
         />
       </div>
 
       {filtered.length === 0 ? (
-        <NoMatches onClear={clearFilters} />
+        <NoMatches onClear={filters.clearFilters} />
       ) : (
         <>
           <div className="overflow-hidden rounded-lg border border-border bg-card/40">
