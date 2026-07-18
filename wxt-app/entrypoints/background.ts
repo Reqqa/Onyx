@@ -100,12 +100,23 @@ async function createSession(lm: any): Promise<any> {
     console.log(`[Onyx] createSession: Completed in ${elapsedMs}ms`);
     return session;
   } catch (err) {
-    console.warn('[Onyx Flow] -> initialPrompts create failed, retrying with legacy systemPrompt shape...', err);
-    const session = await lm.create({ ...sampling, systemPrompt: SYSTEM_PROMPT });
+    if (err instanceof DOMException) {
+      console.warn(`[Onyx Flow] -> initialPrompts create failed (${err.name}: ${err.message}). Retrying with legacy shape...`);
+    } else {
+      console.warn('[Onyx Flow] -> initialPrompts create failed, retrying with legacy systemPrompt shape...', err);
+    }
 
-    const elapsedMs = Date.now() - startTime;
-    console.log(`[Onyx] createSession (fallback): Completed in ${elapsedMs}ms`);
-    return session;
+    try {
+      const session = await lm.create({ ...sampling, systemPrompt: SYSTEM_PROMPT });
+      const elapsedMs = Date.now() - startTime;
+      console.log(`[Onyx] createSession (fallback): Completed in ${elapsedMs}ms`);
+      return session;
+    } catch (fallbackErr) {
+      if (fallbackErr instanceof DOMException) {
+        console.error(`[Onyx Flow] -> Fallback create session failed: ${fallbackErr.name} - ${fallbackErr.message}`);
+      }
+      throw fallbackErr;
+    }
   }
 }
 
@@ -145,6 +156,10 @@ async function getSession(): Promise<any> {
         return null;
       }
 
+      if (status === 'downloadable') {
+        console.log('[Onyx] Model status is "downloadable". Attempting execution to trigger background download sync...');
+      }
+
       console.log(`[Onyx] Calling lm.create()...`);
       aiSession = await createSession(lm);
 
@@ -152,7 +167,13 @@ async function getSession(): Promise<any> {
       console.log(`[Onyx] ✓ Session created successfully in ${elapsedMs}ms`);
       return aiSession;
     } catch (err) {
-      console.error('[Onyx] Error initializing Gemini Nano session:', err);
+      if (err instanceof DOMException) {
+        console.error(`[Onyx] Error initializing Gemini Nano session (DOMException Details):`);
+        console.error(`  -> Code Name: ${err.name}`);
+        console.error(`  -> Reason/Message: ${err.message}`);
+      } else {
+        console.error('[Onyx] Error initializing Gemini Nano session:', err);
+      }
       return null;
     } finally {
       sessionInitPromise = null;
@@ -531,10 +552,13 @@ async function geminiSemanticDetector(
         return [];
       }
 
-      console.error(`[Onyx] Gemini Nano error on chunk ${c + 1}/${chunks.length}:`, err);
-
-      if (err instanceof DOMException && err.name === 'InvalidStateError') {
-        invalidateSession();
+      if (err instanceof DOMException) {
+        console.error(`[Onyx] Gemini Nano DOMException on chunk ${c + 1}/${chunks.length}: ${err.name} - ${err.message}`);
+        if (err.name === 'InvalidStateError') {
+          invalidateSession();
+        }
+      } else {
+        console.error(`[Onyx] Gemini Nano generic error on chunk ${c + 1}/${chunks.length}:`, err);
       }
       return [];
     }

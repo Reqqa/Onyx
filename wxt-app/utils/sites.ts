@@ -106,11 +106,76 @@ const ADAPTERS: SiteAdapter[] = [
     hasActiveFileAttachments: () =>
       !!queryFirst(['.attachment', '[class*="attachment"]', 'button[aria-label*="Remove" i]']),
   },
+  {
+    name: 'Google AI Studio',
+    matches: (h) => h.includes('aistudio.google.com') || h.includes('vertexai'),
+    // Covers chat input components, freeform editor sheets, and direct text areas
+    getComposer: () =>
+      queryFirst([
+        'ms-input-textarea div[contenteditable="true"]',
+        '.prompt-editor div[contenteditable="true"]',
+        'div[contenteditable="true"].textarea-input',
+        'textarea.prompt-input-box'
+      ]),
+    // Resolves core submit buttons via aria text labels, tooltips, or frame parent layout containers
+    getSendButton: () =>
+      queryFirst([
+        'button[aria-label*="Run" i]',
+        'button[mattooltip*="Run" i]',
+        'button[title*="Run" i]',
+        'button.run-button',
+        '.run-actions button'
+      ]),
+    // Captures standard structural file attachments and custom Angular element containers
+    hasActiveFileAttachments: () =>
+      !!queryFirst([
+        'ms-file-chip',
+        '.file-chip-container',
+        'button[aria-label*="Remove file" i]',
+        'button[class*="delete-file"]'
+      ]),
+  },
+  {
+      name: 'Google Search AI Mode',
+      // Matches the primary google.com search interface
+      matches: (h) => h.includes('google.com'),
+      // Targets the "Ask anything" conversational input container box
+      getComposer: () =>
+        queryFirst([
+          'textarea[placeholder*="Ask anything" i]',
+          'textarea[aria-label*="Ask" i]',
+          'div[contenteditable="true"][aria-label*="Ask" i]',
+          'textarea'
+        ]),
+      // Locates the submission/search button adjacent to the text entry area
+      getSendButton: () =>
+        queryFirst([
+          'button[aria-label*="Search" i]',
+          'button[aria-label*="Send" i]',
+          'div[role="button"][aria-label*="Search" i]',
+          '#ai-search-modal-submit',
+          'button[type="submit"]'
+        ]),
+      // Detects embedded document preview chips (like your uploaded Company_Profile.pdf)
+      hasActiveFileAttachments: () =>
+        !!queryFirst([
+          '[class*="file"]',
+          '[class*="attachment"]',
+          'button[aria-label*="Remove" i]',
+          'button[aria-label*="Delete" i]'
+        ]),
+    },
 ];
 
 export function getActiveSiteAdapter(): SiteAdapter | null {
+  // 🛑 GUARD: Skip processing immediately inside embedded authorization, telemetry, or metric iframes.
+  if (window !== window.top) {
+    return null;
+  }
+
   const hostname = window.location.hostname.toLowerCase();
   console.log(`[Onyx Sites] Checking hostname: "${hostname}"`);
+
   const match = ADAPTERS.find((a) => a.matches(hostname));
   console.log(`[Onyx Sites] Adapter found: ${match?.name ?? 'NONE'}`);
   return match ?? null;

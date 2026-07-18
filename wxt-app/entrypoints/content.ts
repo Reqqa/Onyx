@@ -4,9 +4,13 @@ import {
   getActiveSiteAdapter,
   readComposerText,
   isEventInComposer,
-  isSendButtonClick,
 } from '../utils/sites';
-import { openDecisionModal, ModalIssue, UserDecision } from '../utils/decisionModal';
+import { openDecisionModal, UserDecision } from '../utils/decisionModal';
+
+// Set up a global coordination bridge to survive WXT hot-reloads during analysis latency
+const BYPASS_KEY = '__onyx_bypass_governance_active';
+const setGovernanceBypass = (state: boolean) => { (window as any)[BYPASS_KEY] = state; };
+const isGovernanceBypassed = (): boolean => !!(window as any)[BYPASS_KEY];
 
 export default defineContentScript({
   matches: ['<all_urls>'],
@@ -15,6 +19,7 @@ export default defineContentScript({
     console.log('Onyx Interceptor: Active (Real-Time Send Interception + Passive Audit)');
 
     const currentFiles = new Map<string, File>();
+    let interceptionInFlight = false;
 
     function createOnyxNotification(fileName: string) {
       const existingHost = document.getElementById('onyx-toast-container');
@@ -147,7 +152,6 @@ export default defineContentScript({
     document.addEventListener('change', handleFileInputChange, true);
 
     const adapter = getActiveSiteAdapter();
-    const approvedSendTimestamps = new Set<number>();
 
     const handleFocusLock = (e: MouseEvent) => {
       const target = e.target as HTMLElement;
@@ -158,20 +162,64 @@ export default defineContentScript({
     document.addEventListener('mousedown', handleFocusLock, true);
 
     const triggerApprovedSend = () => {
-      const approvalTimestamp = Date.now();
-      approvedSendTimestamps.add(approvalTimestamp);
-      console.log(`[Onyx] Send approved (timestamp: ${approvalTimestamp}).`);
+      if (!adapter) return;
+      const sendButton = adapter.getSendButton();
+      const composer = adapter.getComposer();
 
-      console.log(`[Onyx] Yielding to native action to bypass AI anti-bot protection.`);
-      const toast = createOnyxNotification('Ready to Send');
-      toast.update('Approval granted. Please press Enter or click Send again.', 'CLEAN');
+      if (!sendButton) {
+        console.error('[Onyx] Programmatic resubmit failed: Send button not found in DOM.');
+        return;
+      }
 
+      // 1. Force focus back onto the text composer area
+      if (composer) {
+        composer.focus();
+        // Dispatch input events to force Gemini's reactive framework to look at the DOM
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+        composer.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+
+      // 2. BRUTE-FORCE UNBLOCK THE BUTTON
+      // If Gemini disabled the button during the 107-second wait, native .click() will fail silenty.
+      sendButton.removeAttribute('disabled');
+      (sendButton as any).disabled = false;
+
+      // Strip common framework disabled classes just in case
+      sendButton.classList.remove('mat-button-disabled');
+      sendButton.setAttribute('aria-disabled', 'false');
+
+      // 3. Arm global governance bypass
+      setGovernanceBypass(true);
+      console.log(`[Onyx] Triggering automated, trusted programmatic send chain.`);
+
+      // 4. Inject full trusted mouse interaction sequence
+      const opts = { bubbles: true, cancelable: true, view: window };
+      sendButton.dispatchEvent(new PointerEvent('pointerdown', opts));
+      sendButton.dispatchEvent(new MouseEvent('mousedown', opts));
+      sendButton.dispatchEvent(new MouseEvent('mouseup', opts));
+      sendButton.click();
+
+      // 5. THE ULTIMATE FALLBACK: Keyboard Injection
+      // If Gemini's SPA intercepts and drops synthetic clicks, we trick its text area
+      // into thinking the user hit the physical "Enter" key.
       setTimeout(() => {
-        if (approvedSendTimestamps.has(approvalTimestamp)) {
-          console.log(`[Onyx] Approval window expired for timestamp ${approvalTimestamp}. Re-arming governance.`);
-          approvedSendTimestamps.delete(approvalTimestamp);
+        const textStillExists = readComposerText(adapter).trim().length > 0;
+
+        if (textStillExists && composer) {
+          console.log('[Onyx Fallback] Click sequence bypassed by SPA. Injecting Enter keypress...');
+          const enterOpts = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+
+          composer.dispatchEvent(new KeyboardEvent('keydown', enterOpts));
+          composer.dispatchEvent(new KeyboardEvent('keypress', enterOpts));
+          composer.dispatchEvent(new KeyboardEvent('keyup', enterOpts));
         }
-      }, 8000);
+      }, 80);
+
+      // 6. Tear down bypass tracking after the frame execution finishes
+      setTimeout(() => {
+        setGovernanceBypass(false);
+        currentFiles.clear();
+      }, 400);
     };
 
     const logDecision = async (recordId: string | null, action: UserDecision) => {
@@ -179,8 +227,6 @@ export default defineContentScript({
       try { await browser.runtime.sendMessage({ type: 'LOG_DECISION', recordId, action }); }
       catch (err) { console.error('[Onyx Intercept] Failed to log decision:', err); }
     };
-
-    let interceptionInFlight = false;
 
     const runInterceptionFlow = async () => {
       if (!adapter || interceptionInFlight) return;
@@ -191,16 +237,20 @@ export default defineContentScript({
       }
 
       interceptionInFlight = true;
-
       const modal = openDecisionModal();
-      const promptText = readComposerText(adapter);
-      const filesToScan = Array.from(currentFiles.values());
 
+      // Sanitize standard empty newlines out of processing metrics
+      let promptText = readComposerText(adapter);
+      if (promptText.trim().length === 0) {
+        promptText = "";
+      }
+
+      const filesToScan = Array.from(currentFiles.values());
       const fileFindings = [];
+
       try {
         for (const file of filesToScan) {
           const arrayBuffer = await file.arrayBuffer();
-
           const uint8 = new Uint8Array(arrayBuffer);
           let binary = '';
           const chunkSize = 8192;
@@ -234,6 +284,7 @@ export default defineContentScript({
             total_breaches: fileResponse.payload.total_breaches
           });
         }
+
         console.log('[Onyx Debug] Final Payload to Background:', {
           promptTextLength: promptText.length,
           promptTextValue: promptText,
@@ -250,21 +301,12 @@ export default defineContentScript({
             setTimeout(() => reject(new Error('Analysis timeout')), 240000)
           )
         ]).catch(err => {
-          // FIX: Improved error logging to catch WXT disconnects
           console.error('[Onyx] CRITICAL: Message channel collapsed or timed out. Error:', err);
           return null;
         });
 
-        // FIX: Isolated failure states from legitimate "LOW risk" approvals
-        if (!response) {
-          console.error('[Onyx] Received undefined/null response. Channel closed early or WXT reloaded.');
-          modal.dismiss();
-          triggerApprovedSend();
-          return;
-        }
-
-        if (!response.success) {
-          console.error('[Onyx] Background script reported a failure:', response.error || 'Unknown error');
+        if (!response || !response.success) {
+          console.error('[Onyx] Governance execution error or channel drop. Defaulting to pass.');
           modal.dismiss();
           triggerApprovedSend();
           return;
@@ -277,12 +319,11 @@ export default defineContentScript({
           return;
         }
 
-        // If we reach here, response.success is true AND riskLevel is > LOW
         const decision = await modal.showResults(response.riskLevel, response.issues);
         await logDecision(response.recordId, decision);
 
         if (decision === 'send_anyway') {
-          console.log('[Onyx] User approved send, triggering approved send flow');
+          console.log('[Onyx] User approved send, triggering automated approved send flow');
           triggerApprovedSend();
         } else {
           console.log('[Onyx] User cancelled send');
@@ -302,22 +343,14 @@ export default defineContentScript({
     const handleSendLifecycle = (e: Event) => {
       if (!adapter) return;
 
+      // 🛑 LOOP PROTECTION: Exit early if this event is synthetic or governance is globally bypassed
+      if (!e.isTrusted || isGovernanceBypassed()) return;
+
       const target = e.target as HTMLElement;
       const sendButton = adapter.getSendButton();
       const isSend = sendButton && (sendButton === target || sendButton.contains(target));
 
       if (!isSend) return;
-
-      if (approvedSendTimestamps.size > 0) {
-        if (e.type === 'click') {
-          console.log('[Onyx Debug] Click confirmed - clearing approval window');
-          setTimeout(() => {
-            approvedSendTimestamps.clear();
-            currentFiles.clear();
-          }, 50);
-        }
-        return;
-      }
 
       if (interceptionInFlight) {
         e.preventDefault();
@@ -332,6 +365,7 @@ export default defineContentScript({
       e.preventDefault();
       e.stopImmediatePropagation();
 
+      // Initiate scan flow at leading event interaction
       if (e.type === 'pointerdown' || e.type === 'click') {
         runInterceptionFlow();
       }
@@ -340,12 +374,8 @@ export default defineContentScript({
     const onComposerKeydown = (e: KeyboardEvent) => {
       if (!adapter) return;
 
-      if (e.key === 'Enter' && !e.shiftKey && approvedSendTimestamps.size > 0) {
-        console.log('[Onyx Debug] Enter key pressed during approved window. Allowing.');
-        approvedSendTimestamps.clear();
-        currentFiles.clear();
-        return;
-      }
+      // 🛑 LOOP PROTECTION: Do not intercept Onyx's own synthetic keystroke bypasses
+      if (!e.isTrusted || isGovernanceBypassed()) return;
 
       if (interceptionInFlight) {
         if (e.key === 'Enter' && !e.shiftKey) {
