@@ -1,6 +1,3 @@
-// REMOVE this line at the top:
-// import { parsePdfFile } from '../utils/parser';
-
 import { browser } from 'wxt/browser';
 import {
   getActiveSiteAdapter,
@@ -14,10 +11,9 @@ export default defineContentScript({
   matches: ['<all_urls>'],
 
   async main(ctx) {
-    console.log('Onyx Interceptor: Active  (Real-Time Send Interception + Passive Audit)');
+    console.log('Onyx Interceptor: Active (Real-Time Send Interception + Passive Audit)');
 
     const currentFiles = new Map<string, File>();
-    const sleep = (ms: number) => new Promise((res) => setTimeout(res, ms));
 
     function createOnyxNotification(fileName: string) {
       const existingHost = document.getElementById('onyx-toast-container');
@@ -91,10 +87,10 @@ export default defineContentScript({
           if (dismissTimer) clearTimeout(dismissTimer);
           toast.className = `onyx-toast ${type} visible`;
 
-          let icon = '0', title = 'Onyx Audit';
-          if (type === 'PROCESSING') { icon = ''; title = 'Onyx Monitoring'; }
-          else if (type === 'WARNING') { icon = ''; title = 'Data Leak Logged'; }
-          else if (type === 'CLEAN') { icon = ''; title = 'Security Passed'; }
+          let icon = '🔄', title = 'Onyx Audit';
+          if (type === 'PROCESSING') { icon = '⏳'; title = 'Onyx Monitoring'; }
+          else if (type === 'WARNING') { icon = '⚠️'; title = 'Data Leak Logged'; }
+          else if (type === 'CLEAN') { icon = '✅'; title = 'Security Passed'; }
           else if (type === 'ERROR') { icon = '❌'; title = 'Audit Exception'; }
 
           let contentHtml = `<div class="onyx-filename">${fileName}</div>`;
@@ -125,11 +121,10 @@ export default defineContentScript({
       };
     }
 
-
     const onPageDrop = (e: DragEvent) => {
-      console.log('[Onyx Debug] Drop event intercepted!'); // <-- Add this
+      console.log('[Onyx Debug] Drop event intercepted!');
       if (e.dataTransfer?.files) {
-        console.log('[Onyx Debug] Files found:', e.dataTransfer.files.length); // <-- Add this
+        console.log('[Onyx Debug] Files found:', e.dataTransfer.files.length);
         Array.from(e.dataTransfer.files).forEach(f => {
           console.log('[Onyx Debug] File detected:', f.name, f.type);
           if (f.type === 'application/pdf' || f.name.endsWith('.pdf')) {
@@ -139,7 +134,6 @@ export default defineContentScript({
         });
       }
     };
-
 
     const handleFileInputChange = (e: Event) => {
       const target = e.target as HTMLInputElement;
@@ -156,46 +150,40 @@ export default defineContentScript({
     document.addEventListener('change', handleFileInputChange, true);
 
     const adapter = getActiveSiteAdapter();
-    let bypassNextSend = false;
-    let interceptionInFlight = false;
 
-    const triggerApprovedSend = async () => {
-          bypassNextSend = true;
-          const composer = adapter?.getComposer() as HTMLElement;
-          const button = adapter?.getSendButton() as HTMLElement;
+    // ✅ IMPROVED: Use a Set to track approved sends by timestamp
+    // This prevents the bypass from being consumed before the actual send
+    const approvedSendTimestamps = new Set<number>();
 
-          if (composer) {
-            // 1. Shift focus back to the chat box so Gemini knows we're active
-            composer.focus();
+    // --- FIX 1: Focus Lock Layer ---
+    const handleFocusLock = (e: MouseEvent) => {
+      const target = e.target as HTMLElement;
+      if (target.closest('#onyx-decision-host')) {
+        e.preventDefault();
+      }
+    };
+    document.addEventListener('mousedown', handleFocusLock, true);
 
-            // 2. Fire a dummy input event to force the framework to update its internal state
-            composer.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+    // --- FIX 2: Human-in-the-Loop Release Architecture ---
+    const triggerApprovedSend = () => {
+      const approvalTimestamp = Date.now();
+      approvedSendTimestamps.add(approvalTimestamp);
+      console.log(`[Onyx] Send approved (timestamp: ${approvalTimestamp}). User has 8 seconds to click send.`);
 
-            // 3. Wait a tiny fraction of a second for Gemini's state to sync
-            await new Promise(resolve => setTimeout(resolve, 50));
-          }
+      const composer = adapter?.getComposer() as HTMLElement;
+      if (composer) {
+        composer.focus();
+        composer.dispatchEvent(new Event('input', { bubbles: true, cancelable: true }));
+      }
 
-          if (button) {
-            console.log('[Onyx Debug] Dispatching PointerEvent click sequence');
-            // Use PointerEvent instead of MouseEvent (Wiz framework prefers this)
-            button.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
-            button.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, cancelable: true }));
-            button.click();
-          } else if (composer) {
-            console.warn('[Onyx Intercept] Send button not found. Attempting Enter key fallback.');
-            composer.dispatchEvent(new KeyboardEvent('keydown', {
-              key: 'Enter',
-              code: 'Enter',
-              keyCode: 13,
-              bubbles: true,
-              cancelable: true
-            }));
-          }
-
-          // Reset bypass after a delay
-          setTimeout(() => { bypassNextSend = false; }, 1500);
-        };
-
+      // 8-Second Safety decay window
+      setTimeout(() => {
+        if (approvedSendTimestamps.has(approvalTimestamp)) {
+          console.log(`[Onyx] Approval window expired for timestamp ${approvalTimestamp}. Re-arming governance.`);
+          approvedSendTimestamps.delete(approvalTimestamp);
+        }
+      }, 8000);
+    };
 
     const logDecision = async (recordId: string | null, action: UserDecision) => {
       if (!recordId) return;
@@ -203,126 +191,188 @@ export default defineContentScript({
       catch (err) { console.error('[Onyx Intercept] Failed to log decision:', err); }
     };
 
+    let interceptionInFlight = false;
+
     const runInterceptionFlow = async () => {
-        if (!adapter || interceptionInFlight) return;
-        interceptionInFlight = true;
+      if (!adapter || interceptionInFlight) return;
+      interceptionInFlight = true;
 
-        // 1. Open the modal immediately to show the "Analyzing..." UI
-        const modal = openDecisionModal();
-        // Assuming your openDecisionModal() has a method to show a loading state,
-        // otherwise you can just leave it open as-is during the loop.
+      const modal = openDecisionModal();
+      const promptText = readComposerText(adapter);
+      const filesToScan = Array.from(currentFiles.values());
 
-        // 2. Gather text and files
-        const promptText = readComposerText(adapter);
-        const filesToScan = Array.from(currentFiles.values());
+      const fileFindings = [];
+      try {
+        for (const file of filesToScan) {
+          const arrayBuffer = await file.arrayBuffer();
 
-        // 3. Parse and Scan files
-        const fileFindings = [];
-        try {
-          for (const file of filesToScan) {
-            const arrayBuffer = await file.arrayBuffer();
-            const response = await browser.runtime.sendMessage({
+          const fileResponse = await Promise.race([
+            browser.runtime.sendMessage({
               type: 'PARSE_AND_PROCESS_PDF',
               fileName: file.name,
               fileData: Array.from(new Uint8Array(arrayBuffer))
-            });
+            }),
+            new Promise((_, reject) =>
+              setTimeout(() => reject(new Error('File processing timeout')), 45000)
+            )
+          ]).catch(err => {
+            console.warn('[Onyx] File processing timeout:', err.message);
+            return null;
+          });
 
-            if (response?.success) {
-              fileFindings.push({
-                fileName: file.name,
-                breaches: response.payload.breaches,
-                total_breaches: response.payload.total_breaches
-              });
-            }
+          if (!fileResponse?.success) {
+            console.warn('[Onyx] Skipping file due to processing error');
+            continue;
           }
 
-          // 4. Analyze Prompt
-          const response = await browser.runtime.sendMessage({
+          fileFindings.push({
+            fileName: file.name,
+            breaches: fileResponse.payload.breaches,
+            total_breaches: fileResponse.payload.total_breaches
+          });
+        }
+
+        const response = await Promise.race([
+          browser.runtime.sendMessage({
             type: 'ANALYZE_PROMPT',
             text: promptText,
             fileFindings
-          });
+          }),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('Analysis timeout')), 30000)
+          )
+        ]).catch(err => {
+          console.warn('[Onyx] Analysis timeout, allowing send:', err.message);
+          return null;
+        });
 
-          if (!response?.success || response.riskLevel === 'LOW') {
-            modal.dismiss();
-            triggerApprovedSend();
-            return;
-          }
-
-          // 5. Show Results (using the modal defined at the top)
-          const decision = await modal.showResults(response.riskLevel, response.issues);
-          await logDecision(response.recordId, decision);
-
-          if (decision === 'send_anyway') {
-            triggerApprovedSend();
-          } else {
-            adapter.getComposer()?.focus();
-          }
-        } catch (err) {
-          console.error('[Onyx] Flow error:', err);
+        if (!response) {
+          console.log('[Onyx] No response from background, allowing send');
           modal.dismiss();
           triggerApprovedSend();
-        } finally {
-          interceptionInFlight = false;
+          return;
         }
-      };
 
-    const shouldIntercept = () => {
-      if (!adapter || interceptionInFlight) return false;
-      return readComposerText(adapter).trim().length > 0 || currentFiles.size > 0;
+        if (!response.success || response.riskLevel === 'LOW') {
+          modal.dismiss();
+          triggerApprovedSend();
+          return;
+        }
+
+        const decision = await modal.showResults(response.riskLevel, response.issues);
+        await logDecision(response.recordId, decision);
+
+        if (decision === 'send_anyway') {
+          console.log('[Onyx] User approved send, triggering approved send flow');
+          triggerApprovedSend();
+        } else {
+          console.log('[Onyx] User cancelled send');
+          adapter.getComposer()?.focus();
+        }
+      } catch (err) {
+        console.error('[Onyx] Flow error:', err);
+        modal.dismiss();
+        triggerApprovedSend();
+      } finally {
+        interceptionInFlight = false;
+      }
     };
 
-    const onSendClick = (e: MouseEvent) => {
-      console.log('[Onyx Debug] Click detected on document. Target:', e.target);
+    // --- FIX 3: Unified Early Lifecycle Frame Interceptor ---
+    const sendLifecycleEvents = ['pointerdown', 'mousedown', 'click'];
 
-      if (!adapter) {
-        console.log('[Onyx Debug] Adapter not found.');
-        return;
-      }
+    const handleSendLifecycle = (e: Event) => {
+      if (!adapter) return;
 
-      if (bypassNextSend) {
-        console.log('[Onyx Debug] Bypass active, skipping.');
-        bypassNextSend = false;
-        return;
-      }
+      const target = e.target as HTMLElement;
+      const sendButton = adapter.getSendButton();
+      const isSend = sendButton && (sendButton === target || sendButton.contains(target));
 
-      const isSend = isSendButtonClick(adapter, e.target);
-      console.log('[Onyx Debug] Is Send Button Click:', isSend);
       if (!isSend) return;
 
-      const should = shouldIntercept();
-      console.log('[Onyx Debug] Should Intercept:', should);
-      if (!should) return;
+      // ✅ IMPROVED: Check if this send event is within an approved window
+      if (approvedSendTimestamps.size > 0) {
+        console.log(`[Onyx Debug] Send event detected during approved window. Allowing. Event type: ${e.type}`);
 
-      console.log('[Onyx Debug] Intercepting Send...');
+        // Clear all approved sends on actual click (let it go through)
+        if (e.type === 'click') {
+          console.log('[Onyx Debug] Click confirmed - clearing approval window');
+          approvedSendTimestamps.clear();
+        }
+
+        return; // DON'T BLOCK - let event propagate
+      }
+
+      // If no approval and analysis is in flight, block it
+      if (interceptionInFlight) {
+        console.log(`[Onyx] Blocking ${e.type} - analysis in flight`);
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+
+      const hasContent = readComposerText(adapter).trim().length > 0 || currentFiles.size > 0;
+      if (!hasContent) return;
+
+      console.log(`[Onyx Intercept] Halting ${e.type} to freeze framework state.`);
+      e.preventDefault();
+      e.stopImmediatePropagation();
+
+      if (e.type === 'pointerdown') {
+        runInterceptionFlow();
+      }
+    };
+
+    const onComposerKeydown = (e: KeyboardEvent) => {
+      if (!adapter) return;
+
+      // ✅ IMPROVED: Check if this key event is within an approved window
+      if (e.key === 'Enter' && !e.shiftKey && approvedSendTimestamps.size > 0) {
+        console.log('[Onyx Debug] Enter key pressed during approved window. Allowing.');
+
+        // Clear approval on actual press
+        approvedSendTimestamps.clear();
+        return; // DON'T BLOCK
+      }
+
+      if (interceptionInFlight) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+        return;
+      }
+
+      if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+      if (!isEventInComposer(adapter, e.target)) return;
+
+      const hasContent = readComposerText(adapter).trim().length > 0 || currentFiles.size > 0;
+      if (!hasContent) return;
+
+      console.log('[Onyx Intercept] Halting Enter key down event.');
       e.preventDefault();
       e.stopImmediatePropagation();
       runInterceptionFlow();
     };
 
-    const onComposerKeydown = (e: KeyboardEvent) => {
-      if (!adapter || bypassNextSend) return;
-      if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
-      if (!isEventInComposer(adapter, e.target)) return;
-      if (!shouldIntercept()) return;
-      e.preventDefault(); e.stopImmediatePropagation();
-      runInterceptionFlow();
-    };
-
     if (adapter) {
       console.log(`[Onyx Intercept] Active governance enabled for: ${adapter.name}`);
-      document.addEventListener('click', onSendClick, true);
+      sendLifecycleEvents.forEach(type => document.addEventListener(type, handleSendLifecycle, true));
       document.addEventListener('keydown', onComposerKeydown, true);
     }
 
+    // --- Clean Environment Unregistration Layer ---
     ctx.onInvalidated(() => {
       document.removeEventListener('drop', onPageDrop, true);
       document.removeEventListener('change', handleFileInputChange, true);
+      document.removeEventListener('mousedown', handleFocusLock, true);
+
       if (adapter) {
-        document.removeEventListener('click', onSendClick, true);
+        sendLifecycleEvents.forEach(type => document.removeEventListener(type, handleSendLifecycle, true));
         document.removeEventListener('keydown', onComposerKeydown, true);
       }
       document.getElementById('onyx-decision-host')?.remove();
+      document.getElementById('onyx-toast-container')?.remove();
     });
   },
 });

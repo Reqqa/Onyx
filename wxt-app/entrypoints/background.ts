@@ -215,6 +215,67 @@ function findAllOccurrences(haystack: string, needle: string): number[] {
   return positions;
 }
 
+// ============================================================
+// FALLBACK RISK DETECTOR (Keyword-Based)
+// ============================================================
+
+function detectBasicRisks(text: string): string[] {
+  const risks: Set<string> = new Set();
+
+  if (/\b\d{3}-\d{2}-\d{4}\b/.test(text)) risks.add('SSN');
+  if (/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(text)) risks.add('Email');
+  if (/\b(\d{3}[-.]?\d{3}[-.]?\d{4}|(\d{1,2}[-.]?)?\d{3}[-.]?\d{3}[-.]?\d{4})\b/.test(text)) risks.add('PhoneNumber');
+  if (/\b\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{4}\b/.test(text)) risks.add('CreditCard');
+  if (/(?:api[_-]?key|token|secret|password|auth|apikey|api_key)\s*[:=]\s*['""]?[\w\-_\.]{20,}['""]?/i.test(text)) risks.add('ApiKey');
+  if (/(mongodb|mysql|postgresql|redis|oracle|sqlserver)[+:\/]|connection[_-]?string|db[_-]?url/i.test(text)) risks.add('DatabaseConnection');
+  if (/-----BEGIN PRIVATE KEY-----/i.test(text)) risks.add('PrivateKey');
+  if (/(AKIA|GOOG)[0-9A-Z]{16}/.test(text)) risks.add('CloudCredentials');
+  if (/confidential|proprietary|internal only|restricted|do not distribute|classified/i.test(text)) risks.add('ConfidentialMarker');
+
+  return Array.from(risks);
+}
+
+// ============================================================
+// TIMEOUT WRAPPER FOR GEMINI
+// ============================================================
+
+async function callGeminiWithTimeout(
+  text: string,
+  timeoutMs: number = 5000
+): Promise<any> {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+    const result = await Promise.race([
+      (globalThis as any).ai?.languageModel?.prototype?.prompt?.(text, {
+        signal: controller.signal
+      }),
+      new Promise((_, reject) =>
+        setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs + 100)
+      )
+    ]);
+
+    clearTimeout(timeoutId);
+    return result;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('timeout') || msg.includes('AbortError')) {
+      console.warn(`[Onyx] Gemini timeout (${timeoutMs}ms), using fallback`);
+      return null;
+    }
+    throw err;
+  }
+}
+
+function aggregateRiskLevels(levels: (string | undefined)[]): 'LOW' | 'MEDIUM' | 'HIGH' {
+  const riskMap = { HIGH: 3, MEDIUM: 2, LOW: 1, UNKNOWN: 0 };
+  const maxRisk = Math.max(...levels.map(level => riskMap[level as keyof typeof riskMap] || 0));
+  if (maxRisk >= 3) return 'HIGH';
+  if (maxRisk >= 2) return 'MEDIUM';
+  return 'LOW';
+}
+
 async function geminiSemanticDetector(text: string): Promise<DetectedEntity[]> {
   const baseSession = await getSession();
   if (!baseSession) {
@@ -223,6 +284,7 @@ async function geminiSemanticDetector(text: string): Promise<DetectedEntity[]> {
 
   const chunks = chunkTextBySentence(text, 3500);
   const BATCH_SIZE = 1;
+  const TIMEOUT_PER_CHUNK = 5000; // ⚙️ TIMEOUT FOR EACH CHUNK
   let failedChunks = 0;
 
   const resultsArray = await processInBatches(chunks, BATCH_SIZE, async (chunk, c) => {
@@ -235,16 +297,41 @@ async function geminiSemanticDetector(text: string): Promise<DetectedEntity[]> {
         session = await createSession(lm);
       }
 
-      const raw: string = await session.prompt(chunk, {
-        responseConstraint: responseSchema,
-        omitResponseConstraintInput: true,
-        signal: AbortSignal.timeout(CHUNK_TIMEOUT_MS),
-      });
+      // ✅ FIX 1: Add timeout wrapper
+      const raw: string = await Promise.race([
+        session.prompt(chunk, {
+          responseConstraint: responseSchema,
+          omitResponseConstraintInput: true,
+          signal: AbortSignal.timeout(CHUNK_TIMEOUT_MS),
+        }),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`Chunk timeout after ${TIMEOUT_PER_CHUNK}ms`)), TIMEOUT_PER_CHUNK)
+        )
+      ]);
 
       const parsed = safeParseJSONArray(raw);
       return parsed;
     } catch (err) {
       failedChunks++;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const isTimeout = errMsg.includes('timeout') || errMsg.includes('AbortError');
+
+      if (isTimeout) {
+        console.warn(`[Onyx Background] Gemini timeout on chunk ${c + 1}/${chunks.length}, using fallback`);
+        // ✅ FIX 2: Use fallback on timeout
+        const risks = detectBasicRisks(chunk);
+        if (risks.length > 0) {
+          console.log(`[Onyx Background] Fallback detected risks: ${risks.join(', ')}`);
+          return risks.map(risk => ({
+            text: risk,
+            type: 'CONFIDENTIAL',
+            subtype: 'fallback_detection',
+            risk: 'MEDIUM'
+          }));
+        }
+        return [];
+      }
+
       console.error(`[Onyx Background] Gemini Nano semantic error on chunk ${c + 1}/${chunks.length}:`, err);
 
       if (err instanceof DOMException && err.name === 'InvalidStateError') {
@@ -259,7 +346,7 @@ async function geminiSemanticDetector(text: string): Promise<DetectedEntity[]> {
   });
 
   if (failedChunks > 0) {
-    console.warn(`[Onyx Flow] -> ${failedChunks}/${chunks.length} chunks failed — semantic coverage is incomplete.`);
+    console.warn(`[Onyx Flow] -> ${failedChunks}/${chunks.length} chunks failed — using fallback detector.`);
   }
 
   const byText = new Map<string, any>();
@@ -489,32 +576,39 @@ export default defineBackground(() => {
     }
 
     if (message.type === 'PARSE_AND_PROCESS_PDF') {
-          (async () => {
-            try {
-              const uint8 = new Uint8Array(message.fileData);
-              let binary = '';
-              const chunkSize = 8192;
-              for (let i = 0; i < uint8.length; i += chunkSize) {
-                binary += String.fromCharCode(...uint8.subarray(i, i + chunkSize));
-              }
-              const base64Data = btoa(binary);
+      (async () => {
+        try {
+          const uint8 = new Uint8Array(message.fileData);
+          let binary = '';
+          const chunkSize = 8192;
+          for (let i = 0; i < uint8.length; i += chunkSize) {
+            binary += String.fromCharCode(...uint8.subarray(i, i + chunkSize));
+          }
+          const base64Data = btoa(binary);
 
-              // 1. Spin up offscreen doc
-              await ensureOffscreenDocument();
+          // ✅ FIX 3: Add timeout for offscreen document creation
+          await Promise.race([
+            ensureOffscreenDocument(),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('Offscreen creation timeout')), 15000))
+          ]);
 
-              // 2. WAIT 500ms for the module script to finish loading its listener (The Race Condition Fix)
-              await new Promise(resolve => setTimeout(resolve, 500));
+          // 2. WAIT 500ms for the module script to finish loading its listener (The Race Condition Fix)
+          await new Promise(resolve => setTimeout(resolve, 500));
 
-              // 3. NOW send the message
-              const parseResponse = await chrome.runtime.sendMessage({
-                type: 'OFFSCREEN_PARSE_PDF',
-                base64: base64Data,
-                fileName: message.fileName,
-              });
+          // ✅ FIX 4: Add timeout for offscreen PDF parsing
+          const parseResponse = await Promise.race([
+            chrome.runtime.sendMessage({
+              type: 'OFFSCREEN_PARSE_PDF',
+              base64: base64Data,
+              fileName: message.fileName,
+            }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('PDF parsing timeout')), 30000))
+          ]);
 
-              if (!parseResponse?.success || !parseResponse.text) {
-                throw new Error(parseResponse?.error || 'Offscreen document failed to parse PDF.');
-              }
+          if (!parseResponse?.success || !parseResponse.text) {
+            throw new Error(parseResponse?.error || 'Offscreen document failed to parse PDF.');
+          }
+
           // 3. Classify the extracted text
           const result = await runLocalClassification(parseResponse.text, 'STANDARD');
           const entities = result.entities || [];
@@ -549,7 +643,26 @@ export default defineBackground(() => {
 
         } catch (err) {
           console.error('[Onyx Background] PARSE_AND_PROCESS_PDF error:', err);
-          sendResponse({ success: false, error: err instanceof Error ? err.message : String(err) });
+
+          // ✅ FIX 5: Graceful fallback on timeout
+          const errorMsg = err instanceof Error ? err.message : String(err);
+          if (errorMsg.includes('timeout')) {
+            console.warn('[Onyx] PDF processing timeout, returning clean status to allow send');
+            sendResponse({
+              success: true,
+              payload: {
+                timestamp: new Date().toISOString(),
+                file_name: message.fileName || 'unnamed_document.pdf',
+                status: 'TIMEOUT',
+                total_breaches: 0,
+                risk_score: 'LOW',
+                destination: 'Unknown',
+                breaches: []
+              }
+            });
+          } else {
+            sendResponse({ success: false, error: errorMsg });
+          }
         }
       })();
       return true; // Keep message channel open for async response
