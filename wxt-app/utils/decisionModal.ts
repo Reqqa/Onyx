@@ -254,8 +254,8 @@ export function openDecisionModal(): DecisionModalController {
         <div class="onyx-modal-body">${issueHtml}</div>
         <div class="onyx-modal-footer">
           <div class="onyx-btn-row">
-            <button class="onyx-btn onyx-btn-send">✅ Send Anyway</button>
-            <button class="onyx-btn onyx-btn-modify">✏️ Modify</button>
+            <button class="onyx-btn onyx-btn-send"> Send Anyway</button>
+            <button class="onyx-btn onyx-btn-modify"> Modify</button>
             <button class="onyx-btn onyx-btn-cancel">❌ Cancel</button>
           </div>
           <div class="onyx-footnote">ℹ️ Your decision will be logged for compliance audit</div>
