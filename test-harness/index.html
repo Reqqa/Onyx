@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Onyx Test Harness</title>
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 1.5rem;
+    line-height: 1.4;
+  }
+  h1 { font-size: 1.4rem; margin-bottom: 0.25rem; }
+  p.sub { color: #666; margin-top: 0; }
+  section {
+    border: 1px solid #ccc;
+    border-radius: 6px;
+    padding: 1rem;
+    margin-bottom: 1.25rem;
+  }
+  section > h2 {
+    margin-top: 0;
+    font-size: 1rem;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    color: #555;
+  }
+  textarea {
+    width: 100%;
+    min-height: 140px;
+    font-family: inherit;
+    font-size: 0.95rem;
+    padding: 0.5rem;
+    box-sizing: border-box;
+    resize: vertical;
+  }
+  .btn-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-bottom: 0.75rem;
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid #888;
+    background: #f5f5f5;
+    border-radius: 4px;
+    padding: 0.4rem 0.75rem;
+    font-size: 0.85rem;
+  }
+  button:hover { background: #e8e8e8; }
+  button[type="submit"] {
+    background: #2563eb;
+    color: #fff;
+    border-color: #2563eb;
+    font-weight: 600;
+    padding: 0.6rem 1.5rem;
+  }
+  button[type="submit"]:hover { background: #1d4ed8; }
+  .sample-low { border-color: #2e7d32; }
+  .sample-medium { border-color: #f9a825; }
+  .sample-high { border-color: #ef6c00; }
+  .sample-critical { border-color: #c62828; }
+  .sample-fp { border-color: #616161; }
+  #attachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    margin-top: 0.5rem;
+  }
+  .attachment {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    background: #eef2ff;
+    border: 1px solid #c7d2fe;
+    border-radius: 4px;
+    padding: 0.3rem 0.5rem;
+    font-size: 0.85rem;
+  }
+  .attachment button[aria-label*="Remove"] {
+    background: none;
+    border: none;
+    color: #c62828;
+    font-weight: bold;
+    padding: 0 0.25rem;
+  }
+  #log {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 260px;
+    overflow-y: auto;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.8rem;
+    background: #111;
+    color: #ddd;
+    border-radius: 4px;
+  }
+  #log li {
+    padding: 0.3rem 0.6rem;
+    border-bottom: 1px solid #333;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  #log li:first-child { color: #7fdbff; }
+  .hint { color: #666; font-size: 0.85rem; }
+  #section1 button {
+    color: #111;
+  }
+</style>
+</head>
+<body>
+
+<h1>Onyx Test Harness</h1>
+<p class="sub">Static, offline stand-in for a real AI chat composer. Matches the "Local Testing Env" adapter in <code>sites.ts</code> (hostname <code>localhost</code> / <code>127.0.0.1</code>).</p>
+
+<section>
+  <h2>Event Log</h2>
+  <p class="hint">Every entry below means the action reached this page's own JS — i.e. the extension did <strong>not</strong> block it. A missing entry after an expected action means Onyx likely intercepted it.</p>
+  <ul id="log"></ul>
+</section>
+
+<section id="section1">
+  <h2>Load Sample — Risk Levels</h2>
+  <div class="btn-row">
+    <button type="button" class="sample-low" data-sample="low">LOW risk</button>
+    <button type="button" class="sample-medium" data-sample="medium">MEDIUM risk</button>
+    <button type="button" class="sample-high" data-sample="high">HIGH risk</button>
+    <button type="button" class="sample-critical" data-sample="critical">CRITICAL risk</button>
+  </div>
+
+  <h2>Load Sample — False Positive Checks</h2>
+  <p class="hint">These should generally <em>not</em> trigger a high-risk warning; use them to check the extension isn't over-triggering.</p>
+  <div class="btn-row">
+    <button type="button" class="sample-fp" data-sample="fp-order">Order number</button>
+    <button type="button" class="sample-fp" data-sample="fp-url">Tracking URL</button>
+    <button type="button" class="sample-fp" data-sample="fp-confidential">"confidential"/"private" wording</button>
+    <button type="button" class="sample-fp" data-sample="fp-uuid">UUID</button>
+    <button type="button" class="sample-fp" data-sample="fp-isbn">ISBN</button>
+  </div>
+</section>
+
+<section>
+  <h2>Composer</h2>
+  <form id="composer-form">
+    <textarea id="composer" name="composer" placeholder="Type a message, or click a sample button above..."></textarea>
+
+    <div style="margin-top: 0.75rem;">
+      <label for="file-input"><strong>Attach PDF:</strong></label><br>
+      <input type="file" id="file-input" accept="application/pdf">
+      <div id="attachments"></div>
+    </div>
+
+    <div style="margin-top: 1rem;">
+      <button type="submit">Send</button>
+    </div>
+  </form>
+</section>
+
+<script>
+  const logEl = document.getElementById('log');
+  const form = document.getElementById('composer-form');
+  const composer = document.getElementById('composer');
+  const sendButton = form.querySelector('button[type="submit"]');
+  const fileInput = document.getElementById('file-input');
+  const attachmentsEl = document.getElementById('attachments');
+
+  function timestamp() {
+    const d = new Date();
+    return d.toLocaleTimeString('en-US', { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+  }
+
+  function log(message) {
+    const li = document.createElement('li');
+    li.textContent = '[' + timestamp() + '] ' + message;
+    logEl.prepend(li);
+  }
+
+  // --- Send button click ---
+  sendButton.addEventListener('click', () => {
+    log('Send button clicked (reached page JS)');
+  });
+
+  // --- Form submit ---
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const text = composer.value;
+    log('Form submit reached page JS — composer length: ' + text.length + ' chars');
+  });
+
+  // --- File input change: simulate an attachment chip so hasActiveFileAttachments() has something to find ---
+  fileInput.addEventListener('change', () => {
+    attachmentsEl.innerHTML = '';
+    if (fileInput.files && fileInput.files.length > 0) {
+      const file = fileInput.files[0];
+      log('File input changed — selected "' + file.name + '" (' + file.size + ' bytes)');
+
+      const chip = document.createElement('div');
+      chip.className = 'attachment';
+
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = file.name;
+      chip.appendChild(nameSpan);
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.setAttribute('aria-label', 'Remove attachment');
+      removeBtn.textContent = '×';
+      removeBtn.addEventListener('click', () => {
+        fileInput.value = '';
+        attachmentsEl.innerHTML = '';
+        log('Attachment removed');
+      });
+      chip.appendChild(removeBtn);
+
+      attachmentsEl.appendChild(chip);
+    } else {
+      log('File input changed — no file selected');
+    }
+  });
+
+  // --- Sample text presets ---
+  const SAMPLES = {
+    low: "Hey, can you help me write a short thank-you note to a coworker for covering my shift last week? Nothing fancy, just a couple of friendly sentences.",
+
+    medium: "Hi, please reach out to me at jordan.smith@example.com or call (555) 123-4567 to schedule the follow-up meeting.",
+
+    high: "Here's the info you asked for: card number 4111 1111 1111 1111, SSN 123-45-6789, and my mailing address is 742 Evergreen Terrace, Springfield, IL 62704.",
+
+    critical: "Here are the keys for the deploy script: sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop and AWS key AKIAIOSFODNN7EXAMPLE — please rotate these after testing.",
+
+    "fp-order": "Hi, I wanted to follow up on order number 1234567890123456 — it still shows as processing.",
+
+    "fp-url": "Here's the tracking link for the package: https://tracking.example.com/track?id=1Z999AA10123456784&ref=abcdef1234567890abcdef1234567890abcdef",
+
+    "fp-confidential": "This slide deck is marked confidential but it's actually just our public marketing brochure — nothing private in here, feel free to share it widely.",
+
+    "fp-uuid": "The build artifact ID for this release is 550e8400-e29b-41d4-a716-446655440000, in case you need to reference it later.",
+
+    "fp-isbn": "Can you check if the library has a copy of the book with ISBN 978-3-16-148410-0?"
+  };
+
+  document.querySelectorAll('[data-sample]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const key = btn.getAttribute('data-sample');
+      composer.value = SAMPLES[key] || '';
+      log('Loaded sample: ' + key);
+    });
+  });
+
+  log('Test harness ready.');
+</script>
+
+</body>
+</html>
