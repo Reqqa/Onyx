@@ -81,6 +81,27 @@ const ADAPTERS: SiteAdapter[] = [
       ]),
   },
   {
+    // Google Search "AI Mode" (www.google.com). This hostname is ALSO ordinary
+    // Google Search, so every selector here is AI-Mode-specific: a normal search
+    // page has no `placeholder="Ask anything"` textarea and no `aria-label="Send"`
+    // button, so getComposer/getSendButton return null there and Onyx never
+    // intercepts a regular search. Keyed off semantic attributes, NOT Google's
+    // obfuscated class names (ITIRGe/uMMzHc…), which change frequently.
+    name: 'Google AI Mode',
+    matches: (h) => h.startsWith('www.google.'),
+    getComposer: () =>
+      queryFirst(['textarea[placeholder="Ask anything" i]', 'textarea[aria-label*="Ask" i]']),
+    getSendButton: () =>
+      queryFirst(['button[aria-label="Send" i]', 'button[aria-label*="Send" i]']),
+    hasActiveFileAttachments: () =>
+      !!queryFirst([
+        'div[class*="attachment"]',
+        'div[class*="file-preview"]',
+        'button[aria-label*="Remove file" i]',
+        'button[aria-label*="Remove" i]',
+      ]),
+  },
+  {
     name: 'DeepSeek',
     matches: (h) => h.includes('deepseek.com'),
     getComposer: () => queryFirst(['#chat-input', 'textarea']),
