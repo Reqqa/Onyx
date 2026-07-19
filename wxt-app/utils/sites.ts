@@ -93,13 +93,15 @@ const ADAPTERS: SiteAdapter[] = [
       queryFirst(['textarea[placeholder="Ask anything" i]', 'textarea[aria-label*="Ask" i]']),
     getSendButton: () =>
       queryFirst(['button[aria-label="Send" i]', 'button[aria-label*="Send" i]']),
-    hasActiveFileAttachments: () =>
-      !!queryFirst([
-        'div[class*="attachment"]',
-        'div[class*="file-preview"]',
-        'button[aria-label*="Remove file" i]',
-        'button[aria-label*="Remove" i]',
-      ]),
+    // AI Mode's attachment chip uses obfuscated, unstable class names, no
+    // semantic attributes, and its filename text also appears in chat history —
+    // so it can't be reliably detected. The file bytes ARE still captured
+    // (Google's file input fires a transient `change` before it's removed from
+    // the DOM). Returning true disables the pre-flight "ghost file" clear here,
+    // so a genuinely-attached file gets SCANNED instead of silently dropped
+    // (the safe direction for a DLP tool). Tradeoff: a file attached then removed
+    // before a text-only send may be scanned once — a safe, rare false positive.
+    hasActiveFileAttachments: () => true,
   },
   {
     name: 'DeepSeek',
