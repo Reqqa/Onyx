@@ -190,6 +190,8 @@ function escapeHtml(value: string): string {
 export interface DecisionModalController {
   /** Swap the loading state for the analysis results and wait for the user. */
   showResults: (riskLevel: string, issues: ModalIssue[]) => Promise<UserDecision>;
+  /** Update the analyzing-state status line (driven by ONYX_PROGRESS events). */
+  setProgress: (text: string) => void;
   /** Remove the modal (used when the prompt turns out to be clean). */
   dismiss: () => void;
 }
@@ -222,6 +224,11 @@ export function openDecisionModal(): DecisionModalController {
   shadow.appendChild(overlay);
 
   const dismiss = () => host.remove();
+
+  const setProgress = (text: string) => {
+    const el = shadow.querySelector('.onyx-analyzing-text');
+    if (el) el.textContent = text;
+  };
 
   const showResults = (riskLevel: string, issues: ModalIssue[]): Promise<UserDecision> => {
     return new Promise((resolve) => {
@@ -281,5 +288,5 @@ export function openDecisionModal(): DecisionModalController {
     });
   };
 
-  return { showResults, dismiss };
+  return { showResults, setProgress, dismiss };
 }

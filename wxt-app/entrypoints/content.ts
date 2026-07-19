@@ -14,7 +14,29 @@ export default defineContentScript({
   async main(ctx) {
     console.log('Onyx Interceptor: Active (Real-Time Send Interception + Passive Audit)');
 
+    // Fix 2b: EXPERIMENTAL analyze-while-typing cache priming. OFF by default —
+    // this is the single master switch for the whole feature. When false, no
+    // PREWARM_ANALYZE messages are ever sent, so the background prewarm path is
+    // never exercised. Only flip to true to measure the cache-hit benefit.
+    const ENABLE_PREWARM_ANALYSIS = false;
+
     const currentFiles = new Map<string, File>();
+
+    // Fix 3: map background progress stages to user-facing copy for the modal.
+    const progressCopy = (stage: string, detail?: string): string => {
+      switch (stage) {
+        case 'reading_pdf': return '📄 Reading PDF…';
+        case 'extracting_text': return '📄 Extracting text from PDF…';
+        case 'running_regex':
+        case 'running_gliner': return '🔎 Scanning for known patterns…';
+        case 'filtering_for_semantic': return '🧹 Preparing text for AI analysis…';
+        case 'gemini_reasoning': return detail ? `🧠 AI analyzing (${detail})…` : '🧠 AI analyzing…';
+        case 'merging_results': return '🧩 Merging results…';
+        case 'saving_audit_log': return '🗃️ Recording audit log…';
+        case 'complete': return '✅ Finalizing…';
+        default: return '🛡️ Onyx is analyzing your prompt…';
+      }
+    };
 
     function createOnyxNotification(fileName: string) {
       const existingHost = document.getElementById('onyx-toast-container');
@@ -196,6 +218,16 @@ export default defineContentScript({
       const promptText = readComposerText(adapter);
       const filesToScan = Array.from(currentFiles.values());
 
+      // Fix 3: unique id so we only react to progress for THIS interception
+      // (ignore stray events from other tabs / stale requests).
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const progressListener = (message: any) => {
+        if (message?.type === 'ONYX_PROGRESS' && message.requestId === requestId) {
+          modal.setProgress(progressCopy(message.stage, message.detail));
+        }
+      };
+      browser.runtime.onMessage.addListener(progressListener);
+
       const fileFindings = [];
       try {
         for (const file of filesToScan) {
@@ -213,7 +245,8 @@ export default defineContentScript({
             browser.runtime.sendMessage({
               type: 'PARSE_AND_PROCESS_PDF',
               fileName: file.name,
-              base64Data: base64Data
+              base64Data: base64Data,
+              requestId
             }),
             new Promise((_, reject) =>
               setTimeout(() => reject(new Error('File processing timeout')), 240000)
@@ -244,7 +277,8 @@ export default defineContentScript({
           browser.runtime.sendMessage({
             type: 'ANALYZE_PROMPT',
             text: promptText,
-            fileFindings
+            fileFindings,
+            requestId
           }),
           new Promise((_, reject) =>
             setTimeout(() => reject(new Error('Analysis timeout')), 240000)
@@ -293,6 +327,7 @@ export default defineContentScript({
         modal.dismiss();
         triggerApprovedSend();
       } finally {
+        browser.runtime.onMessage.removeListener(progressListener);
         interceptionInFlight = false;
       }
     };
@@ -367,10 +402,65 @@ export default defineContentScript({
       runInterceptionFlow();
     };
 
+    // Fix 2a: warm the AI session while the user engages the composer, so the
+    // ~25s Gemini Nano cold-start is paid during composition (not on Send) and
+    // the MV3 service worker stays alive. Strictly fire-and-forget: no prompt
+    // text is sent and no analysis runs here.
+    const sendPrewarm = () => {
+      try {
+        Promise.resolve(browser.runtime.sendMessage({ type: 'PREWARM_SESSION' }))
+          .catch(() => { /* SW asleep/reloading — safe to ignore */ });
+      } catch { /* context torn down */ }
+    };
+
+    let prewarmedOnFocus = false;
+    const onComposerFocus = (e: FocusEvent) => {
+      if (!adapter || prewarmedOnFocus) return;
+      if (!isEventInComposer(adapter, e.target)) return;
+      prewarmedOnFocus = true;
+      sendPrewarm();
+    };
+
+    let typingPrewarmTimer: ReturnType<typeof setTimeout> | null = null;
+    const onComposerTyping = (e: Event) => {
+      if (!adapter) return;
+      if (!isEventInComposer(adapter, e.target)) return;
+      if (typingPrewarmTimer) clearTimeout(typingPrewarmTimer);
+      typingPrewarmTimer = setTimeout(sendPrewarm, 2000); // heavy debounce
+    };
+
+    // Fix 2b: debounced analyze-while-typing. Sends the CURRENT composer text so
+    // the background primes the chunk cache; the real Send then hits that cache.
+    // Guarded to stay cheap and never collide with a real interception.
+    let lastPrewarmText = '';
+    let prewarmAnalyzeInFlight = false;
+    let prewarmAnalyzeTimer: ReturnType<typeof setTimeout> | null = null;
+    const onComposerPrewarmAnalyze = (e: Event) => {
+      if (!ENABLE_PREWARM_ANALYSIS || !adapter) return;
+      if (!isEventInComposer(adapter, e.target)) return;
+      if (prewarmAnalyzeTimer) clearTimeout(prewarmAnalyzeTimer);
+      prewarmAnalyzeTimer = setTimeout(() => {
+        const text = readComposerText(adapter); // untrimmed, to match the real send path
+        if (text.trim().length < 15) return;          // too little to be worth a pass
+        if (text === lastPrewarmText) return;          // unchanged since last prewarm
+        if (prewarmAnalyzeInFlight || interceptionInFlight) return; // don't pile up / don't fight a real send
+        lastPrewarmText = text;
+        prewarmAnalyzeInFlight = true;
+        Promise.resolve(browser.runtime.sendMessage({ type: 'PREWARM_ANALYZE', text }))
+          .catch(() => { /* SW asleep/reloading — safe to ignore */ })
+          .finally(() => { prewarmAnalyzeInFlight = false; });
+      }, 1500); // debounce
+    };
+
     if (adapter) {
       console.log(`[Onyx Intercept] Active governance enabled for: ${adapter.name}`);
       sendLifecycleEvents.forEach(type => document.addEventListener(type, handleSendLifecycle, true));
       document.addEventListener('keydown', onComposerKeydown, true);
+      document.addEventListener('focusin', onComposerFocus, true);
+      document.addEventListener('input', onComposerTyping, true);
+      if (ENABLE_PREWARM_ANALYSIS) {
+        document.addEventListener('input', onComposerPrewarmAnalyze, true);
+      }
     }
 
     ctx.onInvalidated(() => {
@@ -381,6 +471,11 @@ export default defineContentScript({
       if (adapter) {
         sendLifecycleEvents.forEach(type => document.removeEventListener(type, handleSendLifecycle, true));
         document.removeEventListener('keydown', onComposerKeydown, true);
+        document.removeEventListener('focusin', onComposerFocus, true);
+        document.removeEventListener('input', onComposerTyping, true);
+        document.removeEventListener('input', onComposerPrewarmAnalyze, true);
+        if (typingPrewarmTimer) clearTimeout(typingPrewarmTimer);
+        if (prewarmAnalyzeTimer) clearTimeout(prewarmAnalyzeTimer);
       }
     });
   }

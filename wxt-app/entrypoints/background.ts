@@ -1,6 +1,6 @@
 import { browser } from 'wxt/browser';
 import { defineBackground } from '#imports';
-import { runLocalClassification, registerSemanticDetector, DetectedEntity } from '../utils/classifier';
+import { runLocalClassification, DetectedEntity } from '../utils/classifier';
 import { supabase } from '../utils/supabase'; // Scoped background DB runner
 
 // NOTE: parsePdfFile (message-based wrapper) and extractPdfText (direct pdf.js call)
@@ -398,10 +398,13 @@ type ProgressStage =
   | 'saving_audit_log'
   | 'complete';
 
-function reportProgress(requestId: string, stage: ProgressStage, detail?: string) {
+// browser.runtime.sendMessage from the service worker does NOT reach content
+// scripts; progress must be delivered to the originating tab explicitly.
+function reportProgress(tabId: number | undefined, requestId: string, stage: ProgressStage, detail?: string) {
+  if (tabId === undefined) return; // no tab to deliver to (e.g. internal warm-up)
   try {
     Promise.resolve(
-      browser.runtime.sendMessage({
+      browser.tabs.sendMessage(tabId, {
         type: 'ONYX_PROGRESS',
         requestId,
         stage,
@@ -409,7 +412,7 @@ function reportProgress(requestId: string, stage: ProgressStage, detail?: string
         timestamp: Date.now(),
       })
     ).catch((_err: unknown) => {
-      // No listener attached (e.g. popup closed) — safe to ignore.
+      // Content script gone (tab closed / navigated) — safe to ignore.
     });
   } catch {
     // sendMessage can throw synchronously if the context is torn down.
@@ -443,10 +446,33 @@ function buildSemanticInput(text: string, alreadyDetected: DetectedEntity[]): st
 // ============================================================
 const GEMINI_BATCH_SIZE = 1;
 
+// ============================================================
+// FIX 2b: Prewarm-analysis concurrency control.
+// Only exercised when content.ts's ENABLE_PREWARM_ANALYSIS flag is turned on;
+// with the flag OFF (shipping default) no prewarm runs and these are inert
+// (the mutex is uncontended, realAnalysisActive toggles harmlessly).
+// ============================================================
+
+// Count of REAL (non-prewarm) analyses in flight. A prewarm pass checks this
+// between chunks and bails, so a real send is never stuck behind prewarm work.
+let realAnalysisActive = 0;
+
+// Serializes access to the shared Gemini session. Overlapping session.prompt()
+// calls throw and invalidate the session, so every prompt goes through here —
+// guaranteeing a prewarm prompt and a real prompt can never run concurrently.
+let promptChain: Promise<unknown> = Promise.resolve();
+function runPromptExclusive<T>(fn: () => Promise<T>): Promise<T> {
+  const run = promptChain.then(fn, fn);
+  promptChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
 async function geminiSemanticDetector(
   text: string,
   alreadyDetected: DetectedEntity[] = [],
   requestId: string = 'default',
+  tabId?: number,
+  isPrewarm: boolean = false,
 ): Promise<DetectedEntity[]> {
   console.log(`[Onyx] geminiSemanticDetector starting for requestId: ${requestId}`);
   const session = await getSession();
@@ -462,49 +488,66 @@ async function geminiSemanticDetector(
   const chunks = chunkTextBySentence(semanticInput, DEFAULT_MAX_CHUNK_CHARS);
   let failedChunks = 0;
 
-  reportProgress(requestId, 'gemini_reasoning', `${chunks.length} chunk(s)`);
+  reportProgress(tabId, requestId, 'gemini_reasoning', `${chunks.length} chunk(s)`);
 
   const resultsArray = await processInBatches(chunks, GEMINI_BATCH_SIZE, async (chunk, c) => {
+    // Fix 2b: a real analysis preempts prewarm — abandon the rest of a prewarm
+    // pass the moment a real ANALYZE_PROMPT is in flight.
+    if (isPrewarm && realAnalysisActive > 0) {
+      console.log(`[Onyx][2b] Prewarm yielding to real analysis at chunk ${c + 1}/${chunks.length}.`);
+      return [];
+    }
+
+    reportProgress(tabId, requestId, 'gemini_reasoning', `chunk ${c + 1}/${chunks.length}`);
     const hash = await sha256(chunk);
     const cached = chunkResultCache.get(hash);
     if (cached) {
+      // Fix 2b: temporary metric — measures how often a real send benefits from
+      // a chunk the prewarm pass already computed. Remove once 2b is decided.
+      if (!isPrewarm) console.log(`[Onyx][2b-metric] Cache HIT on real send — chunk ${c + 1}/${chunks.length} (skipped Gemini)`);
       return cached;
     }
+    if (!isPrewarm) console.log(`[Onyx][2b-metric] Cache MISS on real send — chunk ${c + 1}/${chunks.length} (calling Gemini)`);
 
     try {
       console.log(`[Onyx] Chunk ${c + 1}/${chunks.length}: Sending ${chunk.length} chars to Gemini Nano...`);
       console.log(`[Onyx] Session valid:`, !!session, `- Type: ${session?.constructor?.name}`);
 
       const startTime = Date.now();
-      let completed = false;
-      let timeoutId: ReturnType<typeof setTimeout>;
 
-      // FIX: Capture the timeout handle so it can be cleared
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutId = setTimeout(() => {
-          const elapsedMs = Date.now() - startTime;
-          if (!completed) {
-            console.error(`[Onyx] TIMEOUT FIRED: Chunk ${c + 1}/${chunks.length} exceeded ${elapsedMs}ms (limit: ${CHUNK_TIMEOUT_MS}ms)`);
-            reject(new Error(`Chunk timeout after ${CHUNK_TIMEOUT_MS}ms`));
-          }
-        }, CHUNK_TIMEOUT_MS);
+      // Fix 2b: run the model call under the shared mutex so a prewarm prompt and
+      // a real prompt never touch session.prompt() at the same time.
+      const raw: string = await runPromptExclusive(async () => {
+        let completed = false;
+        let timeoutId: ReturnType<typeof setTimeout>;
+
+        // FIX: Capture the timeout handle so it can be cleared
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            const elapsedMs = Date.now() - startTime;
+            if (!completed) {
+              console.error(`[Onyx] TIMEOUT FIRED: Chunk ${c + 1}/${chunks.length} exceeded ${elapsedMs}ms (limit: ${CHUNK_TIMEOUT_MS}ms)`);
+              reject(new Error(`Chunk timeout after ${CHUNK_TIMEOUT_MS}ms`));
+            }
+          }, CHUNK_TIMEOUT_MS);
+        });
+
+        try {
+          const result = await Promise.race([
+            session.prompt(chunk, {
+              responseConstraint: responseSchema,
+              omitResponseConstraintInput: true,
+            }),
+            timeoutPromise,
+          ]) as string;
+          completed = true;
+          return result;
+        } finally {
+          // FIX: Clean up the event loop!
+          clearTimeout(timeoutId!);
+        }
       });
 
-      let raw: string;
-      try {
-        raw = await Promise.race([
-          session.prompt(chunk, {
-            responseConstraint: responseSchema,
-            omitResponseConstraintInput: true,
-          }),
-          timeoutPromise,
-        ]) as string;
-      } finally {
-        // FIX: Clean up the event loop!
-        clearTimeout(timeoutId!);
-      }
-
-      completed = true;
       const elapsedMs = Date.now() - startTime;
       console.log(`[Onyx] ✓ Chunk ${c + 1}/${chunks.length} completed in ${elapsedMs}ms (response: ${raw.length} chars)`);
 
@@ -554,7 +597,7 @@ async function geminiSemanticDetector(
     }
   }
 
-  reportProgress(requestId, 'merging_results');
+  reportProgress(tabId, requestId, 'merging_results');
 
   const docIndex = new DocumentIndex(text);
   const mapped: DetectedEntity[] = [];
@@ -645,27 +688,36 @@ async function getConfiguredUserId(): Promise<string> {
 async function runClassificationPipeline(
   text: string,
   requestId: string,
+  tabId?: number,
+  isPrewarm: boolean = false,
 ): Promise<DetectedEntity[]> {
   if (!text.trim()) return [];
 
-  reportProgress(requestId, 'running_regex');
-  reportProgress(requestId, 'running_gliner');
-  const localResult = await runLocalClassification(text, 'STANDARD');
-  const localEntities: DetectedEntity[] = localResult.entities || [];
+  // Fix 2b: mark real analyses so an in-flight prewarm can preempt itself.
+  if (!isPrewarm) realAnalysisActive++;
+  try {
+    reportProgress(tabId, requestId, 'running_regex');
+    reportProgress(tabId, requestId, 'running_gliner');
+    const localResult = await runLocalClassification(text, 'STANDARD');
+    const localEntities: DetectedEntity[] = localResult.entities || [];
 
-  reportProgress(requestId, 'filtering_for_semantic');
-  const semanticEntities = await geminiSemanticDetector(text, localEntities, requestId);
+    reportProgress(tabId, requestId, 'filtering_for_semantic');
+    const semanticEntities = await geminiSemanticDetector(text, localEntities, requestId, tabId, isPrewarm);
 
-  return [...localEntities, ...semanticEntities];
+    return [...localEntities, ...semanticEntities];
+  } finally {
+    if (!isPrewarm) realAnalysisActive--;
+  }
 }
 
 async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: any) => void) {
   const requestId = message.requestId || `req_${Date.now()}`;
+  const tabId = sender.tab?.id;
   try {
     const text: string = message.text || '';
     const fileFindings: Array<{ fileName: string; breaches: any[] }> = message.fileFindings || [];
 
-    const entities = await runClassificationPipeline(text, requestId);
+    const entities = await runClassificationPipeline(text, requestId, tabId);
 
     const issues: InterceptIssue[] = entities.map((e: any) => entityToIssue(e));
 
@@ -681,7 +733,7 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
     const tabUrl = sender.tab?.url || sender.url;
     const sourceTool = getCleanDestination(undefined, tabUrl);
 
-    reportProgress(requestId, 'saving_audit_log');
+    reportProgress(tabId, requestId, 'saving_audit_log');
 
     const userId = await getConfiguredUserId();
     let recordId: string | null = null;
@@ -713,7 +765,7 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
       console.error('[Onyx DB Exception] Interception write failed:', dbErr);
     }
 
-    reportProgress(requestId, 'complete');
+    reportProgress(tabId, requestId, 'complete');
     sendResponse({ success: true, riskLevel, issues, recordId, requestId });
   } catch (err) {
     console.error('[Onyx Background] ANALYZE_PROMPT error:', err);
@@ -781,8 +833,6 @@ export default defineBackground(() => {
 
   warmSessionInBackground();
 
-  registerSemanticDetector((text: string) => geminiSemanticDetector(text));
-
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (message.type === 'ANALYZE_PROMPT') {
@@ -795,11 +845,35 @@ export default defineBackground(() => {
       return true; // async response
     }
 
+    if (message.type === 'PREWARM_SESSION') {
+      // Fix 2a: fire-and-forget warm-up. Warms/reuses the singleton AI session so
+      // the ~25s cold-start is paid during composition, and keeps the MV3 service
+      // worker alive while the user types. NO classification, DB write, or response.
+      Promise.resolve(getSession()).catch((err: unknown) =>
+        console.warn('[Onyx] PREWARM_SESSION warm-up failed:', err)
+      );
+      return false; // no async response
+    }
+
+    if (message.type === 'PREWARM_ANALYZE') {
+      // Fix 2b (OFF by default — only reached when content's
+      // ENABLE_PREWARM_ANALYSIS flag is enabled). Silently run the SAME pipeline
+      // as a real send so the chunk cache is primed and the eventual real Send
+      // resolves instantly. Writes nothing, returns nothing, shows no UI:
+      //   - tabId omitted -> reportProgress is a no-op (no modal/toast/progress)
+      //   - isPrewarm=true -> no Supabase write, preemptible by real analysis
+      const text: string = message.text || '';
+      runClassificationPipeline(text, `prewarm_${Date.now()}`, undefined, true)
+        .catch((err: unknown) => console.warn('[Onyx] PREWARM_ANALYZE failed:', err));
+      return false; // fire-and-forget, no response
+    }
+
     if (message.type === 'PARSE_AND_PROCESS_PDF') {
       (async () => {
         const requestId = message.requestId || `pdf_${Date.now()}`;
+        const tabId = sender.tab?.id;
         try {
-          reportProgress(requestId, 'reading_pdf');
+          reportProgress(tabId, requestId, 'reading_pdf');
 
           // FIX: Receive base64 directly, avoiding IPC crash on massive arrays
           const base64Data = message.base64Data;
@@ -821,7 +895,7 @@ export default defineBackground(() => {
 
           await new Promise((resolve) => setTimeout(resolve, 500));
 
-          reportProgress(requestId, 'extracting_text');
+          reportProgress(tabId, requestId, 'extracting_text');
 
           // FIX: Clean up the PDF parsing timeout
           let parseTimeoutId: ReturnType<typeof setTimeout>;
@@ -847,7 +921,7 @@ export default defineBackground(() => {
             throw new Error(parseResponse?.error || 'Offscreen document failed to parse PDF.');
           }
 
-          const entities = await runClassificationPipeline(parseResponse.text, requestId);
+          const entities = await runClassificationPipeline(parseResponse.text, requestId, tabId);
           const tabUrl = sender.tab?.url || sender.url;
           const cleanDestination = getCleanDestination(undefined, tabUrl);
 
@@ -867,7 +941,7 @@ export default defineBackground(() => {
           };
 
           sendResponse({ success: true, payload: dashboardPayload });
-          reportProgress(requestId, 'complete');
+          reportProgress(tabId, requestId, 'complete');
 
           Promise.resolve(
             supabase.from('privacy_breaches').insert([dashboardPayload])
