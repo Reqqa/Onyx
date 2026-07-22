@@ -57,21 +57,6 @@ function App() {
         </div>
       </div>
 
-      <div className="toggle-row">
-        <div>
-          <div className="toggle-label">Protection</div>
-          <div className="toggle-sub">Scan prompts before they send</div>
-        </div>
-        <label className="switch">
-          <input
-            type="checkbox"
-            checked={protectionOn}
-            onChange={() => setProtectionOn((v) => !v)}
-          />
-          <span className="slider" />
-        </label>
-      </div>
-
       <button className="footer-btn" onClick={() => window.open('http://localhost:3001', '_blank')}>
         Open Dashboard
       </button>
