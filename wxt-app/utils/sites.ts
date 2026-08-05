@@ -149,6 +149,98 @@ export function readComposerText(adapter: SiteAdapter): string {
   return composer.innerText || composer.textContent || '';
 }
 
+/** Whitespace-insensitive comparison so framework normalization (Quill wrapping
+ *  text in <p>, collapsing spaces, trailing newlines) doesn't fail verification. */
+function textMatches(a: string, b: string): boolean {
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
+  return norm(a) === norm(b);
+}
+
+function readEditableText(el: HTMLElement): string {
+  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) return el.value;
+  return el.innerText || el.textContent || '';
+}
+
+/** Put the caret across the entire editor so the next insert replaces everything. */
+function selectAllIn(el: HTMLElement) {
+  const selection = window.getSelection();
+  const range = document.createRange();
+  range.selectNodeContents(el);
+  selection?.removeAllRanges();
+  selection?.addRange(range);
+}
+
+/**
+ * Replace the entire composer contents with `text`. Returns true only when the
+ * new text is actually present afterward (verified) — Quill/ProseMirror can
+ * silently revert programmatic edits, and callers rely on an honest result to
+ * fall back to a "edit manually" prompt.
+ *
+ * Handles plain textarea/input (DeepSeek) and framework contenteditable editors
+ * (Quill on Gemini, ProseMirror on ChatGPT/Claude).
+ */
+export function writeComposerText(adapter: SiteAdapter, text: string): boolean {
+  const composer = adapter.getComposer();
+  if (!composer) return false;
+
+  try {
+    // ── Plain textarea / input (DeepSeek, local test page) ──
+    if (composer instanceof HTMLTextAreaElement || composer instanceof HTMLInputElement) {
+      const proto =
+        composer instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+      // Bypass React's value wrapper so the controlled component re-renders.
+      const nativeSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      composer.focus();
+      if (nativeSetter) nativeSetter.call(composer, text);
+      else composer.value = text;
+      composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      return textMatches(composer.value, text);
+    }
+
+    // ── contenteditable (Quill on Gemini, ProseMirror on ChatGPT/Claude) ──
+    composer.focus();
+
+    // Strategy 1: select-all → delete → insertText. execCommand fires the
+    // beforeinput/input events Quill & ProseMirror observe, so their internal
+    // model stays authoritative (a raw textContent write gets reverted).
+    selectAllIn(composer);
+    document.execCommand('delete', false);
+    document.execCommand('insertText', false, text);
+    if (textMatches(readEditableText(composer), text)) return true;
+
+    // Strategy 2 (Quill-friendly fallback): rebuild the DOM as <p> lines the way
+    // Quill expects, then fire a paste-shaped input event so the MutationObserver
+    // reconciles it into the model.
+    selectAllIn(composer);
+    const lines = text.split('\n');
+    composer.innerHTML = lines
+      .map((line) => `<p>${line ? escapeForHtml(line) : '<br>'}</p>`)
+      .join('');
+    composer.dispatchEvent(
+      new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: text }),
+    );
+    if (textMatches(readEditableText(composer), text)) return true;
+
+    // Strategy 3: last-resort plain text node + input event.
+    composer.textContent = text;
+    composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+    return textMatches(readEditableText(composer), text);
+  } catch (err) {
+    console.error('[Onyx Sites] writeComposerText failed:', err);
+    return false;
+  }
+}
+
+/** Minimal HTML escaping for the Quill rebuild fallback. */
+function escapeForHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /** True when the event target sits inside the site's prompt composer. */
 export function isEventInComposer(adapter: SiteAdapter, target: EventTarget | null): boolean {
   if (!(target instanceof Node)) return false;

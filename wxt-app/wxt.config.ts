@@ -11,7 +11,7 @@ export default defineConfig({
   modules: ['@wxt-dev/module-react'],
   manifest: {
 
-    permissions: ['offscreen'],
+    permissions: ['offscreen', 'notifications', 'storage'],
     host_permissions: ['http://localhost:11434/*', 'http://localhost:1234/*'],
     content_security_policy: {
       // Compliance fix: Only use 'self', 'wasm-unsafe-eval', and 'object-src'

@@ -1,6 +1,6 @@
 import { browser } from 'wxt/browser';
 import { defineBackground } from '#imports';
-import { runLocalClassification, DetectedEntity } from '../utils/classifier';
+import { runLocalClassification, DetectedEntity, deriveCategoryFromEntities, rewriteWithPlaceholders, stripPlaceholderEntities, normalizeEntityRisks } from '../utils/classifier';
 import { supabase } from '../utils/supabase'; // Scoped background DB runner
 
 // NOTE: parsePdfFile (message-based wrapper) and extractPdfText (direct pdf.js call)
@@ -734,6 +734,70 @@ async function getConfiguredUserId(): Promise<string> {
   }
 }
 
+// ============================================================
+// APPROVAL DECISION NOTIFICATIONS
+// ============================================================
+// Spec §5: when an admin approves/rejects a request, push a native
+// browser notification to the employee (in addition to the live popup
+// update). Best-effort — a sleeping MV3 service worker can miss the
+// realtime event, and the popup still reflects the decision on open.
+// ============================================================
+
+const notifiedApprovalIds = new Set<string>();
+
+function showDecisionNotification(record: any) {
+  const approved = (record?.admin_decision ?? record?.status) === 'APPROVED';
+  const title = approved ? 'Onyx: Request Approved ✅' : 'Onyx: Request Not Approved ⛔';
+  const feedback: string = record?.admin_feedback || '';
+  const base = approved
+    ? 'Your flagged prompt was approved. You can now send it.'
+    : 'Your flagged prompt was not approved.';
+  const message = feedback ? `${base}\n\n"${feedback}"` : base;
+
+  try {
+    // iconUrl is optional in MV3 Chrome; omit it to avoid a missing-asset failure.
+    browser.notifications.create(`onyx_approval_${record.id}_${Date.now()}`, {
+      type: 'basic',
+      title,
+      message,
+      iconUrl: browser.runtime.getURL('/wxt.svg'),
+      priority: 2,
+    } as any).catch(() => {
+      // Some Chrome builds reject the SVG iconUrl — retry without it.
+      browser.notifications.create({ type: 'basic', title, message } as any).catch(() => {});
+    });
+  } catch {
+    // notifications permission missing or context torn down — non-fatal.
+  }
+}
+
+async function initApprovalNotifications() {
+  try {
+    const userId = await getConfiguredUserId();
+    supabase
+      .channel(`bg_approval_notify_${userId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'approval_requests',
+          filter: `user_id=eq.${userId}`,
+        },
+        (payload: any) => {
+          const rec = payload.new;
+          // Only fire once, and only after an admin decision has been recorded.
+          if (!rec?.admin_decision || notifiedApprovalIds.has(rec.id)) return;
+          notifiedApprovalIds.add(rec.id);
+          showDecisionNotification(rec);
+        },
+      )
+      .subscribe();
+  } catch (err) {
+    console.warn('[Onyx] Approval notification subscription failed:', err);
+  }
+}
+
 async function runClassificationPipeline(
   text: string,
   requestId: string,
@@ -753,7 +817,12 @@ async function runClassificationPipeline(
     reportProgress(tabId, requestId, 'filtering_for_semantic');
     const semanticEntities = await geminiSemanticDetector(text, localEntities, requestId, tabId, isPrewarm);
 
-    return [...localEntities, ...semanticEntities];
+    // Drop Onyx's own placeholders ([EMAIL_1], [NAME_2], …) so a sanitized
+    // prompt isn't re-flagged, then cap contact-info risk so the semantic layer
+    // can't escalate a lone email/phone into the HIGH/CRITICAL approval queue.
+    return normalizeEntityRisks(
+      stripPlaceholderEntities(text, [...localEntities, ...semanticEntities]),
+    );
   } finally {
     if (!isPrewarm) realAnalysisActive--;
   }
@@ -766,7 +835,29 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
     const text: string = message.text || '';
     const fileFindings: Array<{ fileName: string; breaches: any[] }> = message.fileFindings || [];
 
+    // ── Pre-check: if this exact prompt was already approved, skip classification ──
+    const promptExcerpt = text.slice(0, 1000);
+    const { data: priorApproval } = await supabase
+      .from('approval_requests')
+      .select('id')
+      .eq('status', 'APPROVED')
+      .eq('flagged_prompt_excerpt', promptExcerpt)
+      .maybeSingle();
+
+    if (priorApproval) {
+      console.log('[Onyx] Prompt matches prior approval — auto-allowing.');
+      reportProgress(tabId, requestId, 'complete');
+      sendResponse({ success: true, riskLevel: 'LOW', riskScore: 0, issues: [], requiresApproval: false, recordId: null, rewrittenText: null, requestId });
+      return;
+    }
+    // ─────────────────────────────────────────────────────────────────────────────
+
     const entities = await runClassificationPipeline(text, requestId, tabId);
+
+    // Sanitized version of the composer text — sensitive spans swapped for
+    // numbered placeholders. Only spans within `text` are replaced, so PDF/file
+    // findings are naturally excluded. Empty string when there's nothing to fix.
+    const rewrittenText = rewriteWithPlaceholders(text, entities);
 
     const issues: InterceptIssue[] = entities.map((e: any) => entityToIssue(e));
 
@@ -782,24 +873,35 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
     const tabUrl = sender.tab?.url || sender.url;
     const sourceTool = getCleanDestination(undefined, tabUrl);
 
+    // Derive structured risk metadata
+    const requiresApproval = ['HIGH', 'CRITICAL'].includes(riskLevel);
+    const { category: riskCategory, reason: riskReason } = deriveCategoryFromEntities(entities);
+    const RISK_NUMERIC: Record<string, number> = { LOW: 15, MEDIUM: 40, HIGH: 65, CRITICAL: 85 };
+    const riskScore = RISK_NUMERIC[riskLevel] ?? 15;
+
     reportProgress(tabId, requestId, 'saving_audit_log');
 
     const userId = await getConfiguredUserId();
     let recordId: string | null = null;
+    let approvalId: string | null = null;
     try {
       const { data, error } = await supabase
         .from('prompt_interceptions')
         .insert([{
           user_id: userId,
           source_tool: sourceTool,
-          prompt_excerpt: text.slice(0, 500),
+          prompt_excerpt: text.slice(0, 1000),
           prompt_length: text.length,
           file_names: fileFindings.map((f) => f.fileName),
           detected_issues: issues,
           total_issues: issues.length,
           risk_classification: riskLevel,
+          risk_category: riskCategory,
+          risk_reason: riskReason,
           user_action: riskLevel === 'LOW' ? 'auto_allowed' : null,
-          is_blocked: false,
+          is_blocked: requiresApproval,
+          status: requiresApproval ? 'PENDING_APPROVAL' : (riskLevel === 'LOW' ? 'INTERCEPTED' : 'INTERCEPTED'),
+          approval_status: requiresApproval ? 'PENDING' : null,
           ...(riskLevel === 'LOW' ? { decision_at: new Date().toISOString() } : {}),
         }])
         .select('id')
@@ -810,12 +912,43 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
       } else {
         recordId = data?.id ?? null;
       }
+
+      // Create approval request for HIGH/CRITICAL prompts
+      if (requiresApproval && recordId) {
+        const { data: approvalData, error: approvalError } = await supabase
+          .from('approval_requests')
+          .insert([{
+            prompt_interception_id: recordId,
+            user_id: userId,
+            organization_id: 'default-org',
+            flagged_prompt_excerpt: text.slice(0, 1000),
+            risk_score: riskScore,
+            risk_category: riskCategory,
+            risk_reason: riskReason,
+            status: 'PENDING',
+          }])
+          .select('id')
+          .single();
+
+        if (approvalError) {
+          console.error('[Onyx DB Error] Approval request creation failed:', approvalError.message);
+        } else {
+          approvalId = approvalData?.id ?? null;
+          // Link approval back to interception
+          if (approvalId) {
+            await supabase
+              .from('prompt_interceptions')
+              .update({ approval_id: approvalId })
+              .eq('id', recordId);
+          }
+        }
+      }
     } catch (dbErr: unknown) {
       console.error('[Onyx DB Exception] Interception write failed:', dbErr);
     }
 
     reportProgress(tabId, requestId, 'complete');
-    sendResponse({ success: true, riskLevel, issues, recordId, requestId });
+    sendResponse({ success: true, riskLevel, riskScore, riskCategory, riskReason, requiresApproval, approvalId, issues, recordId, rewrittenText, requestId });
   } catch (err) {
     console.error('[Onyx Background] ANALYZE_PROMPT error:', err);
     sendResponse({ success: false, error: err instanceof Error ? err.message : String(err), requestId });
@@ -881,6 +1014,7 @@ export default defineBackground(() => {
   console.log('[Onyx] Service worker registered.');
 
   warmSessionInBackground();
+  initApprovalNotifications();
 
   browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
 

@@ -20,5 +20,6 @@ export const actionBadge: Record<string, { label: string; cls: string }> = {
   auto_allowed: { label: 'Auto-Allowed', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40' },
   send_anyway: { label: '🚩 Sent Anyway', cls: 'bg-red-600 text-white border-red-400' },
   modify: { label: 'Modified', cls: 'bg-sky-500/15 text-sky-300 border-sky-500/40' },
+  rewrite: { label: 'Rewritten', cls: 'bg-teal-500/15 text-teal-300 border-teal-500/40' },
   cancel: { label: 'Blocked', cls: 'bg-slate-500/15 text-slate-200 border-slate-500/40' },
 };

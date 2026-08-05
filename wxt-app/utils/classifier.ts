@@ -13,6 +13,16 @@
 // - Maintains all existing interfaces and compatibility
 // ============================================================
 
+export type RiskCategory =
+  | 'DATA_SENSITIVITY'
+  | 'POLICY_VIOLATION'
+  | 'PERM_VIOLATION'
+  | 'CREDENTIAL_EXPOSURE'
+  | 'PII_EXPOSURE'
+  | 'UNCLASSIFIED';
+
+export const APPROVAL_THRESHOLD = 66; // riskScore >= 50 requires admin approval
+
 export type EntityType =
   | "PERSON"
   | "ORGANIZATION"
@@ -43,6 +53,9 @@ export interface DetectedEntity {
 export interface ClassificationResult {
   safe: boolean;
   riskScore: number;
+  riskCategory: RiskCategory;
+  riskReason: string;
+  requiresApproval: boolean;
   entities: DetectedEntity[];
   summary: {
     pii: number;
@@ -119,6 +132,67 @@ function isBlacklisted(text: string): boolean {
     }
   }
   return false;
+}
+
+// Onyx's own rewrite placeholders (e.g. [EMAIL_1], [NAME_2], [REDACTED]) must
+// NEVER be re-flagged. Otherwise a prompt that was just sanitized via Rewrite
+// would loop straight back into the decision/approval flow — the Gemini Nano
+// semantic layer in particular happily treats "[EMAIL_1]" as the email value.
+const ONYX_PLACEHOLDER_RE = /^\[[A-Z][A-Z0-9_]*\]$/;
+// Global form used to locate placeholder REGIONS inside a larger prompt.
+const ONYX_PLACEHOLDER_GLOBAL_RE = /\[[A-Z][A-Z0-9_]*\]/g;
+
+export function isOnyxPlaceholder(text: string): boolean {
+  return ONYX_PLACEHOLDER_RE.test((text || '').trim());
+}
+
+/**
+ * Drop any entity that overlaps one of Onyx's own placeholders ([EMAIL_1], …).
+ * Overlap (not exact match) is required because the Gemini semantic layer often
+ * reports the placeholder without its brackets ("EMAIL_1"), so the entity span
+ * lands INSIDE the "[...]" region rather than exactly on it.
+ */
+export function stripPlaceholderEntities(
+  text: string,
+  entities: DetectedEntity[],
+): DetectedEntity[] {
+  const spans: Array<[number, number]> = [];
+  for (const m of text.matchAll(ONYX_PLACEHOLDER_GLOBAL_RE)) {
+    spans.push([m.index!, m.index! + m[0].length]);
+  }
+  if (spans.length === 0) return entities;
+
+  return entities.filter((e) => {
+    // Position-based overlap catches semantic entities mapped inside brackets…
+    for (const [s, end] of spans) {
+      if (e.start < end && e.end > s) return false;
+    }
+    // …and a fallback for any entity whose own text is a bare/bracketed placeholder.
+    const raw = (e.text || '').trim();
+    return !(isOnyxPlaceholder(raw) || isOnyxPlaceholder(`[${raw}]`));
+  });
+}
+
+// The deterministic policy is authoritative for the risk of well-defined contact
+// info: an email or phone number is MEDIUM. The Gemini semantic layer is
+// unreliable and sometimes returns these as HIGH, which (after merge) would push
+// a lone email into the HIGH/CRITICAL approval queue instead of the MEDIUM
+// decision modal where Rewrite/Modify live. Cap those types so the model can't
+// escalate them.
+const RISK_RANK: Record<RiskLevel, number> = { LOW: 0, MEDIUM: 1, HIGH: 2, CRITICAL: 3 };
+const MAX_RISK_BY_TYPE: Partial<Record<EntityType, RiskLevel>> = {
+  EMAIL: 'MEDIUM',
+  PHONE: 'MEDIUM',
+};
+
+export function normalizeEntityRisks(entities: DetectedEntity[]): DetectedEntity[] {
+  return entities.map((e) => {
+    const cap = MAX_RISK_BY_TYPE[e.type];
+    if (cap && RISK_RANK[e.risk] > RISK_RANK[cap]) {
+      return { ...e, risk: cap };
+    }
+    return e;
+  });
 }
 
 const RULES: DetectorRule[] = [
@@ -614,6 +688,67 @@ function calculateRisk(entities: DetectedEntity[]): number {
 }
 
 // ============================================================
+// Risk Category Derivation
+// ============================================================
+
+export function deriveCategoryFromEntities(entities: DetectedEntity[]): {
+  category: RiskCategory;
+  reason: string;
+} {
+  if (entities.length === 0) return { category: 'UNCLASSIFIED', reason: 'No issues detected' };
+
+  const hasSecrets = entities.some(e => e.type === 'SECRET');
+  const hasIdentifiers = entities.some(e => e.type === 'IDENTIFIER');
+  const hasPII = entities.some(e => ['EMAIL', 'PHONE', 'PERSON', 'LOCATION'].includes(e.type));
+  const hasFinancial = entities.some(e => e.type === 'FINANCIAL');
+  const hasCode = entities.some(e => e.type === 'SOURCE_CODE');
+  const hasConfidential = entities.some(e => e.type === 'CONFIDENTIAL');
+
+  if (hasSecrets) {
+    const secretEntity = entities.find(e => e.type === 'SECRET');
+    return {
+      category: 'CREDENTIAL_EXPOSURE',
+      reason: `Contains credentials or API keys: ${secretEntity?.subtype?.replace(/_/g, ' ') ?? 'secret'}`,
+    };
+  }
+  if (hasIdentifiers) {
+    const count = entities.filter(e => e.type === 'IDENTIFIER').length;
+    const first = entities.find(e => e.type === 'IDENTIFIER');
+    return {
+      category: 'PII_EXPOSURE',
+      reason: `Contains ${count} personal identifier(s): ${first?.subtype?.replace(/_/g, ' ') ?? 'ID number'}`,
+    };
+  }
+  if (hasPII) {
+    const piiTypes = [...new Set(entities.filter(e => ['EMAIL', 'PHONE', 'PERSON', 'LOCATION'].includes(e.type)).map(e => e.type.toLowerCase()))];
+    return {
+      category: 'PII_EXPOSURE',
+      reason: `Contains personal information: ${piiTypes.join(', ')}`,
+    };
+  }
+  if (hasFinancial) {
+    const count = entities.filter(e => e.type === 'FINANCIAL').length;
+    return {
+      category: 'DATA_SENSITIVITY',
+      reason: `Contains ${count} financial data element(s)`,
+    };
+  }
+  if (hasCode) {
+    return {
+      category: 'POLICY_VIOLATION',
+      reason: 'Contains source code that may violate data sharing policies',
+    };
+  }
+  if (hasConfidential) {
+    return {
+      category: 'DATA_SENSITIVITY',
+      reason: 'Contains confidential or restricted content markers',
+    };
+  }
+  return { category: 'UNCLASSIFIED', reason: 'Unclassified sensitive content detected' };
+}
+
+// ============================================================
 // Main Classifier
 // ============================================================
 
@@ -640,8 +775,12 @@ export async function classifyPrompt(
   const entropySecrets = detectHighEntropySecrets(text, allEntities);
   allEntities = [...allEntities, ...entropySecrets];
 
-  // 4. Merge overlapping entities
-  const mergedEntities = mergeEntities(allEntities);
+  // 4. Merge overlapping entities, drop Onyx's own rewrite placeholders so a
+  //    sanitized prompt isn't re-flagged, then cap contact-info risk so the
+  //    semantic layer can't escalate a lone email/phone past MEDIUM.
+  const mergedEntities = normalizeEntityRisks(
+    stripPlaceholderEntities(text, mergeEntities(allEntities)),
+  );
 
   // 5. Calculate risk score
   const riskScore = calculateRisk(mergedEntities);
@@ -656,9 +795,14 @@ export async function classifyPrompt(
     code: mergedEntities.filter((e) => e.type === "SOURCE_CODE").length,
   };
 
+  const { category: riskCategory, reason: riskReason } = deriveCategoryFromEntities(mergedEntities);
+
   return {
     safe: riskScore < 30,
     riskScore,
+    riskCategory,
+    riskReason,
+    requiresApproval: riskScore >= APPROVAL_THRESHOLD,
     entities: mergedEntities,
     summary,
     recommendation: riskScore >= 30 ? "REDACT" : "ALLOW",
@@ -692,6 +836,75 @@ export function redact(text: string, entities: DetectedEntity[]): string {
     const after = output.slice(entity.end);
     const replacement = `[${entity.type}_REDACTED]`;
     output = before + replacement + after;
+  }
+  return output;
+}
+
+// ============================================================
+// Rewrite Helper — numbered placeholders
+// ============================================================
+// Replaces each detected sensitive span with a human-readable, numbered
+// placeholder (e.g. [EMAIL_1], [EMAIL_2], [NAME_1]). Distinct literal
+// values get distinct numbers so the downstream AI can still tell two
+// entities apart; identical values reuse the same placeholder.
+
+const PLACEHOLDER_LABELS: Record<EntityType, string> = {
+  EMAIL: 'EMAIL',
+  PHONE: 'PHONE',
+  IDENTIFIER: 'ID',
+  FINANCIAL: 'CARD',
+  SECRET: 'SECRET',
+  LOCATION: 'ADDRESS',
+  PERSON: 'NAME',
+  ORGANIZATION: 'ORG',
+  SOURCE_CODE: 'CODE',
+  CONFIDENTIAL: 'CONFIDENTIAL',
+  LEGAL: 'LEGAL',
+};
+
+export function rewriteWithPlaceholders(
+  text: string,
+  entities: DetectedEntity[],
+): string {
+  if (!text || entities.length === 0) return text;
+
+  // Merge overlaps, then walk left→right to assign numbers in reading order.
+  const merged = mergeEntities(entities);
+  const inOrder = [...merged].sort((a, b) => a.start - b.start);
+
+  // baseLabel -> (value -> assigned placeholder), plus a per-label counter.
+  const assigned = new Map<string, Map<string, string>>();
+  const counters = new Map<string, number>();
+  const placeholderFor = new Map<DetectedEntity, string>();
+
+  for (const entity of inOrder) {
+    const base = PLACEHOLDER_LABELS[entity.type] ?? 'REDACTED';
+    // Use the actual source span for value identity (entity.text can drift for
+    // merged/semantic entities), normalized so trivial casing differences reuse
+    // the same placeholder.
+    const value = text.slice(entity.start, entity.end).trim().toLowerCase();
+
+    let byValue = assigned.get(base);
+    if (!byValue) {
+      byValue = new Map<string, string>();
+      assigned.set(base, byValue);
+    }
+
+    let placeholder = byValue.get(value);
+    if (!placeholder) {
+      const next = (counters.get(base) ?? 0) + 1;
+      counters.set(base, next);
+      placeholder = `[${base}_${next}]`;
+      byValue.set(value, placeholder);
+    }
+    placeholderFor.set(entity, placeholder);
+  }
+
+  // Apply replacements right→left so earlier start/end indices stay valid.
+  let output = text;
+  for (const entity of [...inOrder].sort((a, b) => b.start - a.start)) {
+    const placeholder = placeholderFor.get(entity)!;
+    output = output.slice(0, entity.start) + placeholder + output.slice(entity.end);
   }
   return output;
 }

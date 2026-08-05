@@ -7,7 +7,10 @@ A real-time security dashboard for monitoring privacy breaches and prompt interc
 - **Real-time updates** via Supabase live subscriptions
 - **Privacy Breach Monitoring**: Track detected data breaches with risk scoring
 - **Prompt Interception Tracking**: Monitor LLM prompt security events
-- **Compliance Dashboard**: Gauge overall security posture with key metrics
+- **Compliance Dashboard**: Gauge overall security posture with key metrics (Intercepted, Overrides, Blocked, Modified)
+- **Admin Approval Queue**: Review HIGH/CRITICAL prompts the extension blocked, filter by status/risk category, and Approve/Reject with required feedback + optional internal reasoning ([`ApprovalQueue.tsx`](components/ApprovalQueue.tsx), [`ApprovalDecisionForm.tsx`](components/ApprovalDecisionForm.tsx))
+- **User Approval History**: Per-user timeline of decisions and the admin feedback each user received ([`UserApprovalHistory.tsx`](components/UserApprovalHistory.tsx))
+- **Feedback Patterns & Insights**: Aggregated rejection trends per risk category with training recommendations — computed live from approval decisions when no batch job has materialized them ([`FeedbackAggregator.tsx`](components/FeedbackAggregator.tsx), [`lib/feedbackEngine.ts`](lib/feedbackEngine.ts))
 - **Advanced Filtering**: Search, risk level, action status, time range, and custom date filters
 - **Responsive Design**: Works seamlessly on desktop to mobile
 - **Keyboard Navigation**: Fully accessible table operations with arrow keys and enter
@@ -66,10 +69,16 @@ npm run lint
 
 ## Database Schema
 
-The dashboard expects two Supabase tables:
+The dashboard reads from six Supabase tables (created by [`../supabase_setup.sql`](../supabase_setup.sql)):
 
+- `prompt_interceptions`: LLM prompt security events with risk_classification, risk_category, approval_status, user_action, created_at
 - `privacy_breaches`: Breach detection events with timestamp, risk_score, status
-- `prompt_interceptions`: LLM prompt security events with risk_classification, user_action, created_at
+- `approval_requests`: Admin approval queue for HIGH/CRITICAL prompts
+- `approval_decision_log`: Immutable audit record of each admin decision
+- `approval_notifications`: Per-user notifications for approve/reject outcomes
+- `feedback_patterns`: Aggregated rejection trends and training recommendations
+
+All six have Realtime enabled and permissive anon RLS policies for the prototype.
 
 ## Technology Stack
 

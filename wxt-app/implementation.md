@@ -47,3 +47,18 @@ I guess its somewhat more accurate but somewat more retarded?
 
 
 Bro im using local LLM to call now zzz........
+
+---
+
+## Update — current architecture (approval workflow)
+
+The "censor / mask-and-unmask" idea in the notes above was the original plan. The shipped build went a **different, stronger** direction: instead of silently masking data, Onyx **blocks** risky prompts and routes them through a **human-in-the-loop admin approval queue**. There is no "Send Anyway" — zero bypass.
+
+**Flow today:**
+- `content.ts` intercepts Send / Enter and file uploads before they leave the browser.
+- `background.ts` runs the three-tier classifier (regex + Luhn + Shannon entropy + Gemini Nano) and derives a `riskCategory` + `riskReason`.
+- **LOW** → auto-allow. **MEDIUM** → Modify/Cancel modal. **HIGH/CRITICAL** → blocked, written to `approval_requests`, employee sees a "pending review" modal.
+- An admin approves/rejects in the dashboard (Approval Queue) with required feedback. The decision is logged, mirrored onto the interception, and pushed to the employee via a Supabase realtime subscription (popup) and a native browser notification (`background.ts` → `initApprovalNotifications`).
+- `utils/feedbackEngine.ts` aggregates rejection patterns and suggests targeted training; the dashboard surfaces this in the Feedback Patterns panel.
+
+The classifier still exposes `redact()` for masking, but the product flow is **govern-and-approve**, not mask-and-forward. See [`README.md`](README.md) and the root [`HOWTORUN.md`](../HOWTORUN.md) for the authoritative description.

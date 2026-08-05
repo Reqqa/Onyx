@@ -11,11 +11,14 @@ import { ErrorBanner } from '@/components/ErrorBanner';
 import { InterceptionList } from '@/components/InterceptionList';
 import { BreachList } from '@/components/BreachList';
 import { OverviewCharts } from '@/components/OverviewCharts';
+import { ApprovalQueue } from '@/components/ApprovalQueue';
+import { FeedbackAggregator } from '@/components/FeedbackAggregator';
+import { UserApprovalHistory } from '@/components/UserApprovalHistory';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 
-type DashboardView = 'interceptions' | 'breaches';
+type DashboardView = 'interceptions' | 'breaches' | 'approvals';
 
 function TabCount({ value }: { value: number }) {
   return (
@@ -33,6 +36,10 @@ export default function Home() {
 
   const initialLoading = loading && interceptions.length === 0 && breaches.length === 0;
 
+  const pendingCount = interceptions.filter(
+    i => i.status === 'PENDING_APPROVAL' && i.approval_status === 'PENDING'
+  ).length;
+
   const skeleton = (
     <div className="grid gap-2">
       {Array.from({ length: 6 }).map((_, i) => (
@@ -43,7 +50,7 @@ export default function Home() {
 
   return (
     <div className="flex min-h-full flex-col">
-      {/* Top header bar: wordmark + description left; live status + sync right. */}
+      {/* Header */}
       <header className="relative flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-3 sm:px-6">
         <div
           className="onyx-grid pointer-events-none absolute inset-0 opacity-40 [mask-image:linear-gradient(to_bottom,black,transparent)]"
@@ -51,7 +58,7 @@ export default function Home() {
         />
         <div className="relative flex min-w-0 items-center gap-3">
           <div className="flex items-baseline gap-2">
-            <span className="text-lg font-bold leading-none tracking-[0.34em] text-foreground">ONYX</span>
+            <span className="font-display text-2xl leading-none tracking-tight text-foreground">Onyx</span>
             <span
               className="h-1.5 w-1.5 translate-y-[-1px] rounded-full bg-emerald-500 shadow-[0_0_8px] shadow-emerald-500/70"
               aria-hidden="true"
@@ -80,46 +87,52 @@ export default function Home() {
       <main className="mx-auto w-full max-w-7xl space-y-4 p-4 sm:p-6">
         {error && <ErrorBanner message={error} onRetry={fetchAll} />}
 
-        {/* Row 1 — compact overview band: posture + four KPIs, one dense row. */}
+        {/* Overview band: posture + KPIs */}
         <OverviewBand stats={stats} />
 
-        {/* Row 2 — display-only overview of the active tab's full dataset. */}
-        <OverviewCharts
-          tab={tab}
-          interceptions={interceptions}
-          breaches={breaches}
-          interceptionRange={interceptionFilters.range}
-          interceptionRangeKey={interceptionFilters.rangeKey}
-          breachRange={breachFilters.range}
-          breachRangeKey={breachFilters.rangeKey}
-        />
+        {/* Charts for the active tab */}
+        {tab !== 'approvals' && (
+          <OverviewCharts
+            tab={tab as 'interceptions' | 'breaches'}
+            interceptions={interceptions}
+            breaches={breaches}
+            interceptionRange={interceptionFilters.range}
+            interceptionRangeKey={interceptionFilters.rangeKey}
+            breachRange={breachFilters.range}
+            breachRangeKey={breachFilters.rangeKey}
+          />
+        )}
 
-        {/* Row 3 — segmented tab bar + the active section's toolbar + table. */}
+        {/* Tabs */}
         <Tabs value={tab} onValueChange={(v: string) => setTab(v as DashboardView)} className="gap-4">
           <TabsList aria-label="Dashboard section" className="h-9 bg-muted/60 p-1">
             <TabsTrigger
               value="interceptions"
               className="group gap-1.5 px-3"
               title="Prompts flagged and paused before being sent."
-              aria-describedby="tab-desc-interceptions"
             >
               Prompt Interceptions
               <TabCount value={interceptions.length} />
-              <span id="tab-desc-interceptions" className="sr-only">
-                Prompts flagged and paused before being sent to an AI tool.
-              </span>
             </TabsTrigger>
             <TabsTrigger
               value="breaches"
               className="group gap-1.5 px-3"
               title="Files or text sent that were found to contain sensitive/private data."
-              aria-describedby="tab-desc-breaches"
             >
               File Breach Log
               <TabCount value={breaches.length} />
-              <span id="tab-desc-breaches" className="sr-only">
-                Files or text sent that were found to contain sensitive or private data.
-              </span>
+            </TabsTrigger>
+            <TabsTrigger
+              value="approvals"
+              className="group gap-1.5 px-3"
+              title="Admin review queue for high-risk intercepted prompts."
+            >
+              Approval Queue
+              {pendingCount > 0 && (
+                <span className="rounded-full bg-red-500/15 px-1.5 py-px text-[11px] font-bold tabular-nums text-red-500">
+                  {pendingCount}
+                </span>
+              )}
             </TabsTrigger>
           </TabsList>
 
@@ -141,6 +154,16 @@ export default function Home() {
             ) : (
               <BreachList breaches={breaches} flashIds={flashIds} filters={breachFilters} />
             )}
+          </TabsContent>
+
+          <TabsContent value="approvals" className="space-y-8">
+            <ApprovalQueue />
+            <div className="border-t border-border pt-6">
+              <UserApprovalHistory />
+            </div>
+            <div className="border-t border-border pt-6">
+              <FeedbackAggregator />
+            </div>
           </TabsContent>
         </Tabs>
       </main>

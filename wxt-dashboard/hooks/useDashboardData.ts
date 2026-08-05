@@ -128,17 +128,29 @@ export function useDashboardData() {
   // Compliance stats
   const stats = useMemo(() => {
     const total = interceptions.length;
-    const overrides = interceptions.filter((r) => r.user_action === 'send_anyway').length;
-    const blocked = interceptions.filter((r) => r.user_action === 'cancel').length;
-    const modified = interceptions.filter((r) => r.user_action === 'modify').length;
+    // "Send Anyway" is gone — the only way a blocked prompt proceeds now is an
+    // admin override via the approval queue. Count those as overrides.
+    const overrides = interceptions.filter((r) => r.approval_status === 'APPROVED').length;
+    // Blocked = user canceled at the modal, or an admin rejected the request.
+    const blocked = interceptions.filter(
+      (r) =>
+        r.approval_status !== 'APPROVED' &&
+        (r.user_action === 'cancel' || r.approval_status === 'REJECTED')
+    ).length;
+    // Both "modify" (manual edit) and "rewrite" (one-click sanitize) are the
+    // user fixing the prompt in response to the warning — count them together.
+    const modified = interceptions.filter(
+      (r) => r.user_action === 'modify' || r.user_action === 'rewrite'
+    ).length;
     const decided = overrides + blocked + modified;
     const complianceRate = decided > 0 ? Math.round(((blocked + modified) / decided) * 100) : 100;
-    // Unresolved high-severity exposure: HIGH/CRITICAL prompts that were either
-    // still pending or explicitly sent anyway (not blocked/modified).
+    // Unresolved high-severity exposure: HIGH/CRITICAL prompts still awaiting an
+    // admin decision, or MEDIUM+ prompts intercepted but never resolved.
     const threats = interceptions.filter(
       (r) =>
         (r.risk_classification === 'HIGH' || r.risk_classification === 'CRITICAL') &&
-        (r.user_action === null || r.user_action === 'send_anyway')
+        (r.approval_status === 'PENDING' ||
+          (r.approval_status == null && r.user_action == null))
     ).length;
     return { total, overrides, blocked, modified, complianceRate, threats };
   }, [interceptions]);

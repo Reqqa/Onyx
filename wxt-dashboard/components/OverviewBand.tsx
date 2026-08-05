@@ -68,7 +68,7 @@ export function OverviewBand({ stats }: { stats: Stats }) {
               </p>
               <InfoTip
                 label="System Posture"
-                text="Reflects unresolved HIGH/CRITICAL prompts that are still pending or were sent anyway — the count shown is the live threat exposure."
+                text="Reflects unresolved HIGH/CRITICAL prompts still awaiting admin review — the count shown is the live threat exposure."
               />
             </div>
             <p
@@ -102,12 +102,12 @@ export function OverviewBand({ stats }: { stats: Stats }) {
           label="Overrides"
           value={stats.overrides}
           tone={stats.overrides > 0 ? 'danger' : 'default'}
-          info="Times a user chose to send a flagged prompt anyway, despite the warning."
+          info="Times an admin approved a blocked high-risk prompt after reviewing it in the approval queue."
         />
         <Kpi
           label="Blocked"
           value={stats.blocked}
-          info="Times a user canceled sending after being warned."
+          info="Prompts stopped for good — canceled by the user at the modal, or rejected by an admin."
         />
         <Kpi
           label="Modified"

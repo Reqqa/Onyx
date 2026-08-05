@@ -3,6 +3,7 @@ import { browser } from 'wxt/browser';
 import {
   getActiveSiteAdapter,
   readComposerText,
+  writeComposerText,
   isEventInComposer,
   isSendButtonClick,
 } from '../utils/sites';
@@ -50,17 +51,19 @@ export default defineContentScript({
 
       const style = document.createElement('style');
       style.textContent = `
+        @import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&display=swap');
         .onyx-toast {
           position: fixed;
           top: 24px;
-          right: -400px;
+          right: -420px;
           width: 360px;
-          background: #11141a;
-          border-left: 4px solid #3b82f6;
-          border-radius: 8px;
-          box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 10px 10px -5px rgba(0, 0, 0, 0.4);
-          color: #f3f4f6;
-          font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+          background: #101010;
+          border: 1px solid rgba(235, 232, 224, 0.14);
+          border-left: 2px solid #ebe8e0;
+          border-radius: 4px;
+          box-shadow: 0 24px 40px -12px rgba(0, 0, 0, 0.75);
+          color: #ebe8e0;
+          font-family: 'Space Mono', ui-monospace, 'Courier New', monospace;
           padding: 16px;
           z-index: 2147483647;
           transition: all 0.4s cubic-bezier(0.16, 1, 0.3, 1);
@@ -70,23 +73,23 @@ export default defineContentScript({
         .onyx-toast.visible { right: 24px; opacity: 1; }
         .onyx-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
         .onyx-title-wrap { display: flex; align-items: center; gap: 8px; }
-        .onyx-icon { font-size: 18px; }
-        .onyx-title { font-weight: 600; font-size: 14px; letter-spacing: 0.5px; text-transform: uppercase; }
-        .onyx-close { background: transparent; border: none; color: #9ca3af; cursor: pointer; font-size: 16px; padding: 0; line-height: 1; }
-        .onyx-close:hover { color: #f3f4f6; }
-        .onyx-body { font-size: 13px; color: #9ca3af; line-height: 1.4; }
-        .onyx-filename { color: #e5e7eb; font-weight: 500; word-break: break-all; margin-bottom: 6px; }
-        .onyx-status-text { font-style: italic; color: #60a5fa; }
+        .onyx-icon { font-size: 16px; }
+        .onyx-title { font-weight: 700; font-size: 12px; letter-spacing: 0.12em; text-transform: uppercase; }
+        .onyx-close { background: transparent; border: none; color: #8f8a7e; cursor: pointer; font-size: 16px; padding: 0; line-height: 1; }
+        .onyx-close:hover { color: #ebe8e0; }
+        .onyx-body { font-size: 12px; color: #8f8a7e; line-height: 1.5; }
+        .onyx-filename { color: #ebe8e0; font-weight: 700; word-break: break-all; margin-bottom: 6px; }
+        .onyx-status-text { color: #b7b2a6; }
         .onyx-badge-list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
-        .onyx-badge { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.3); color: #fca5a5; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 4px; }
-        .onyx-toast.PROCESSING { border-left-color: #3b82f6; }
-        .onyx-toast.PROCESSING .onyx-title { color: #60a5fa; }
-        .onyx-toast.WARNING { border-left-color: #ef4444; }
-        .onyx-toast.WARNING .onyx-title { color: #f87171; }
-        .onyx-toast.CLEAN { border-left-color: #10b981; }
-        .onyx-toast.CLEAN .onyx-title { color: #34d399; }
-        .onyx-toast.ERROR { border-left-color: #f59e0b; }
-        .onyx-toast.ERROR .onyx-title { color: #fbbf24; }
+        .onyx-badge { background: rgba(201, 106, 90, 0.14); border: 1px solid rgba(201, 106, 90, 0.34); color: #d9705f; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; padding: 2px 8px; border-radius: 999px; }
+        .onyx-toast.PROCESSING { border-left-color: #b7b2a6; }
+        .onyx-toast.PROCESSING .onyx-title { color: #b7b2a6; }
+        .onyx-toast.WARNING { border-left-color: #c96a5a; }
+        .onyx-toast.WARNING .onyx-title { color: #d9705f; }
+        .onyx-toast.CLEAN { border-left-color: #7ba889; }
+        .onyx-toast.CLEAN .onyx-title { color: #7ba889; }
+        .onyx-toast.ERROR { border-left-color: #c9a24a; }
+        .onyx-toast.ERROR .onyx-title { color: #c9a24a; }
       `;
 
       const toast = document.createElement('div');
@@ -311,14 +314,36 @@ export default defineContentScript({
           return;
         }
 
-        // If we reach here, response.success is true AND riskLevel is > LOW
-        const decision = await modal.showResults(response.riskLevel, response.issues);
+        // HIGH/CRITICAL: already blocked and submitted for approval by background
+        if (response.requiresApproval) {
+          console.log('[Onyx] Prompt requires approval. Showing pending state.');
+          modal.showApprovalPending(response.riskReason || 'Sensitive content detected.');
+          await logDecision(response.recordId, 'cancel');
+          return;
+        }
+
+        // MEDIUM: show modal with Rewrite / Modify / Cancel (no send anyway).
+        // Rewrite is offered only when the background produced a sanitized
+        // version that actually differs from what's in the composer.
+        const rewritten = typeof response.rewrittenText === 'string' ? response.rewrittenText : '';
+        const canRewrite = rewritten.length > 0 && rewritten !== promptText;
+
+        const decision = await modal.showResults(response.riskLevel, response.issues, canRewrite);
         await logDecision(response.recordId, decision);
 
-        if (decision === 'send_anyway') {
-          console.log('[Onyx] User approved send, triggering approved send flow');
-          triggerApprovedSend();
+        if (decision === 'rewrite') {
+          console.log('[Onyx] User chose to rewrite prompt with placeholders');
+          const ok = writeComposerText(adapter, rewritten);
+          const toast = createOnyxNotification('Prompt Sanitized');
+          if (ok) {
+            toast.update('🛡️ Sensitive data replaced with placeholders — review, then send.', 'CLEAN');
+          } else {
+            toast.update('Could not rewrite automatically — please edit the prompt manually.', 'ERROR');
+          }
+          adapter.getComposer()?.focus();
         } else {
+          // 'cancel' — dismiss without sending; leave the prompt so the user can
+          // edit it manually or abandon it.
           console.log('[Onyx] User cancelled send');
           adapter.getComposer()?.focus();
         }

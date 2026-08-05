@@ -2,7 +2,7 @@
 // Shadow-DOM decision modal shown when Onyx intercepts a risky prompt.
 // Resolves with the user's choice so the content script can proceed.
 
-export type UserDecision = 'send_anyway' | 'modify' | 'cancel';
+export type UserDecision = 'modify' | 'cancel' | 'rewrite';
 
 export interface ModalIssue {
   type: string;
@@ -20,23 +20,31 @@ const RISK_EMOJI: Record<string, string> = {
 };
 
 const MODAL_CSS = `
+  @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@1,600;1,700&family=Space+Mono:wght@400;700&display=swap');
+  :host {
+    --onyx-serif: 'Playfair Display', Georgia, 'Times New Roman', serif;
+    --onyx-mono: 'Space Mono', ui-monospace, 'Courier New', monospace;
+    --onyx-cream: #ebe8e0;
+    --onyx-dim: #8f8a7e;
+    --onyx-line: rgba(235, 232, 224, 0.14);
+  }
   .onyx-overlay {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.6);
-    backdrop-filter: blur(2px);
+    background: rgba(0, 0, 0, 0.72);
+    backdrop-filter: blur(3px);
     z-index: 2147483647;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: var(--onyx-mono);
   }
   .onyx-modal {
-    background: #11141a;
-    color: #f3f4f6;
-    border: 1px solid #262b36;
-    border-radius: 12px;
-    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.7);
+    background: #101010;
+    color: #ebe8e0;
+    border: 1px solid var(--onyx-line);
+    border-radius: 4px;
+    box-shadow: 0 30px 60px -15px rgba(0, 0, 0, 0.8);
     width: min(560px, calc(100vw - 48px));
     max-height: 80vh;
     display: flex;
@@ -45,46 +53,52 @@ const MODAL_CSS = `
     animation: onyx-pop 0.25s cubic-bezier(0.16, 1, 0.3, 1);
   }
   @keyframes onyx-pop {
-    from { transform: scale(0.96) translateY(8px); opacity: 0; }
+    from { transform: scale(0.97) translateY(8px); opacity: 0; }
     to { transform: scale(1) translateY(0); opacity: 1; }
   }
   .onyx-modal-header {
-    padding: 18px 22px 14px;
-    border-bottom: 1px solid #1f242e;
+    padding: 20px 24px 16px;
+    border-bottom: 1px solid var(--onyx-line);
   }
   .onyx-modal-title {
-    font-size: 15px;
+    font-family: var(--onyx-serif);
+    font-style: italic;
+    font-size: 22px;
     font-weight: 700;
-    letter-spacing: 0.4px;
-    text-transform: uppercase;
+    letter-spacing: 0.01em;
+    text-transform: none;
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
+    color: var(--onyx-cream);
   }
-  .onyx-modal-title.critical { color: #f87171; }
-  .onyx-modal-title.high { color: #fb923c; }
-  .onyx-modal-title.medium { color: #facc15; }
+  .onyx-modal-title.critical { color: #d9705f; }
+  .onyx-modal-title.high { color: #cf9a5f; }
+  .onyx-modal-title.medium { color: #c9a24a; }
   .onyx-modal-sub {
-    margin-top: 4px;
-    font-size: 12px;
-    color: #9ca3af;
+    margin-top: 6px;
+    font-family: var(--onyx-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--onyx-dim);
   }
   .onyx-modal-body {
-    padding: 16px 22px;
+    padding: 18px 24px;
     overflow-y: auto;
     flex: 1;
   }
   .onyx-issue {
-    border-left: 4px solid #6b7280;
-    background: #171b23;
-    border-radius: 6px;
-    padding: 10px 14px;
+    border-left: 2px solid var(--onyx-dim);
+    background: #171716;
+    border-radius: 3px;
+    padding: 12px 15px;
     margin-bottom: 10px;
   }
-  .onyx-issue.critical { border-left-color: #ef4444; background: rgba(239, 68, 68, 0.08); }
-  .onyx-issue.high { border-left-color: #f97316; background: rgba(249, 115, 22, 0.08); }
-  .onyx-issue.medium { border-left-color: #eab308; background: rgba(234, 179, 8, 0.07); }
-  .onyx-issue.low { border-left-color: #10b981; background: rgba(16, 185, 129, 0.07); }
+  .onyx-issue.critical { border-left-color: #c96a5a; background: rgba(201, 106, 90, 0.07); }
+  .onyx-issue.high { border-left-color: #c1974f; background: rgba(193, 151, 79, 0.07); }
+  .onyx-issue.medium { border-left-color: #c9a24a; background: rgba(201, 162, 74, 0.06); }
+  .onyx-issue.low { border-left-color: #7ba889; background: rgba(123, 168, 137, 0.06); }
   .onyx-issue-head {
     display: flex;
     align-items: center;
@@ -93,43 +107,52 @@ const MODAL_CSS = `
     margin-bottom: 4px;
   }
   .onyx-issue-type {
-    font-size: 13px;
-    font-weight: 600;
-    color: #e5e7eb;
+    font-family: var(--onyx-mono);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--onyx-cream);
   }
   .onyx-badge {
-    font-size: 10px;
+    font-family: var(--onyx-mono);
+    font-size: 9px;
     font-weight: 700;
     padding: 2px 8px;
     border-radius: 999px;
-    letter-spacing: 0.5px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
   }
-  .onyx-badge.critical { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
-  .onyx-badge.high { background: rgba(249, 115, 22, 0.18); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.4); }
-  .onyx-badge.medium { background: rgba(234, 179, 8, 0.15); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.35); }
-  .onyx-badge.low { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.35); }
+  .onyx-badge.critical { background: rgba(201, 106, 90, 0.16); color: #d9705f; border: 1px solid rgba(201, 106, 90, 0.4); }
+  .onyx-badge.high { background: rgba(193, 151, 79, 0.16); color: #cf9a5f; border: 1px solid rgba(193, 151, 79, 0.4); }
+  .onyx-badge.medium { background: rgba(201, 162, 74, 0.14); color: #c9a24a; border: 1px solid rgba(201, 162, 74, 0.34); }
+  .onyx-badge.low { background: rgba(123, 168, 137, 0.14); color: #7ba889; border: 1px solid rgba(123, 168, 137, 0.34); }
   .onyx-issue-detected {
     font-size: 12px;
-    color: #cbd5e1;
+    color: #d9d5cb;
     word-break: break-word;
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    background: rgba(0, 0, 0, 0.25);
-    border-radius: 4px;
-    padding: 4px 8px;
-    margin: 6px 0;
+    font-family: var(--onyx-mono);
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid var(--onyx-line);
+    border-radius: 2px;
+    padding: 5px 9px;
+    margin: 7px 0;
   }
   .onyx-issue-rec {
+    font-family: var(--onyx-mono);
     font-size: 12px;
-    color: #93c5fd;
+    line-height: 1.45;
+    color: var(--onyx-dim);
   }
   .onyx-issue-file {
+    font-family: var(--onyx-mono);
     font-size: 11px;
-    color: #a5b4fc;
+    color: #b7b2a6;
     margin-top: 4px;
   }
   .onyx-modal-footer {
-    padding: 14px 22px 18px;
-    border-top: 1px solid #1f242e;
+    padding: 16px 24px 20px;
+    border-top: 1px solid var(--onyx-line);
   }
   .onyx-btn-row {
     display: flex;
@@ -137,45 +160,57 @@ const MODAL_CSS = `
   }
   .onyx-btn {
     flex: 1;
-    padding: 11px 8px;
-    border: none;
-    border-radius: 8px;
-    font-size: 13px;
+    padding: 12px 8px;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    font-family: var(--onyx-mono);
+    font-size: 12px;
     font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
     cursor: pointer;
-    transition: filter 0.15s ease, transform 0.1s ease;
-    color: #fff;
+    transition: filter 0.15s ease, transform 0.1s ease, background 0.15s;
+    color: #101010;
   }
-  .onyx-btn:hover { filter: brightness(1.15); }
   .onyx-btn:active { transform: scale(0.98); }
-  .onyx-btn-send { background: #b91c1c; }
-  .onyx-btn-modify { background: #b45309; }
-  .onyx-btn-cancel { background: #374151; }
+  .onyx-btn-rewrite { background: var(--onyx-cream); border-color: var(--onyx-cream); }
+  .onyx-btn-rewrite:hover { filter: brightness(0.92); }
+  .onyx-btn-modify { background: transparent; color: var(--onyx-cream); border-color: var(--onyx-line); }
+  .onyx-btn-modify:hover { border-color: var(--onyx-cream); }
+  .onyx-btn-cancel { background: transparent; color: var(--onyx-dim); border-color: var(--onyx-line); }
+  .onyx-btn-cancel:hover { border-color: var(--onyx-cream); color: var(--onyx-cream); }
   .onyx-footnote {
-    margin-top: 10px;
-    font-size: 11px;
-    color: #6b7280;
+    margin-top: 12px;
+    font-family: var(--onyx-mono);
+    font-size: 10px;
+    letter-spacing: 0.04em;
+    color: var(--onyx-dim);
     text-align: center;
+    line-height: 1.5;
   }
   .onyx-spinner-wrap {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 14px;
-    padding: 36px 0;
+    gap: 16px;
+    padding: 40px 0;
   }
   .onyx-spinner {
-    width: 28px;
-    height: 28px;
-    border: 3px solid #1f2937;
-    border-top-color: #3b82f6;
+    width: 26px;
+    height: 26px;
+    border: 2px solid rgba(235, 232, 224, 0.15);
+    border-top-color: var(--onyx-cream);
     border-radius: 50%;
     animation: onyx-spin 0.8s linear infinite;
   }
   @keyframes onyx-spin { to { transform: rotate(360deg); } }
   .onyx-analyzing-text {
-    font-size: 13px;
-    color: #9ca3af;
+    font-family: var(--onyx-mono);
+    font-size: 12px;
+    letter-spacing: 0.04em;
+    color: var(--onyx-dim);
+    text-align: center;
+    max-width: 320px;
   }
 `;
 
@@ -188,8 +223,14 @@ function escapeHtml(value: string): string {
 }
 
 export interface DecisionModalController {
-  /** Swap the loading state for the analysis results and wait for the user. */
-  showResults: (riskLevel: string, issues: ModalIssue[]) => Promise<UserDecision>;
+  /**
+   * Swap the loading state for the analysis results and wait for the user.
+   * `canRewrite` controls whether the one-click Rewrite action is offered
+   * (hidden when there's no composer text to sanitize, e.g. file-only risk).
+   */
+  showResults: (riskLevel: string, issues: ModalIssue[], canRewrite?: boolean) => Promise<UserDecision>;
+  /** Show a blocking approval-submitted state (no user choices). */
+  showApprovalPending: (riskReason: string) => void;
   /** Update the analyzing-state status line (driven by ONYX_PROGRESS events). */
   setProgress: (text: string) => void;
   /** Remove the modal (used when the prompt turns out to be clean). */
@@ -230,7 +271,7 @@ export function openDecisionModal(): DecisionModalController {
     if (el) el.textContent = text;
   };
 
-  const showResults = (riskLevel: string, issues: ModalIssue[]): Promise<UserDecision> => {
+  const showResults = (riskLevel: string, issues: ModalIssue[], canRewrite: boolean = true): Promise<UserDecision> => {
     return new Promise((resolve) => {
       const emoji = RISK_EMOJI[riskLevel] ?? '🟡';
       const issueHtml = issues
@@ -261,10 +302,10 @@ export function openDecisionModal(): DecisionModalController {
         <div class="onyx-modal-body">${issueHtml}</div>
         <div class="onyx-modal-footer">
           <div class="onyx-btn-row">
-            <button class="onyx-btn onyx-btn-send"> Send Anyway</button>
-            <button class="onyx-btn onyx-btn-modify"> Modify</button>
+            ${canRewrite ? `<button class="onyx-btn onyx-btn-rewrite">✨ Rewrite</button>` : ''}
             <button class="onyx-btn onyx-btn-cancel">❌ Cancel</button>
           </div>
+          ${canRewrite ? `<div class="onyx-footnote">✨ Rewrite swaps sensitive data for placeholders (e.g. [EMAIL_1]) — you review before sending. Cancel leaves your prompt untouched so you can edit it yourself.</div>` : ''}
           <div class="onyx-footnote">ℹ️ Your decision will be logged for compliance audit</div>
         </div>
       `;
@@ -274,19 +315,49 @@ export function openDecisionModal(): DecisionModalController {
         resolve(decision);
       };
 
-      modal.querySelector('.onyx-btn-send')!.addEventListener('click', () => finish('send_anyway'));
-      modal.querySelector('.onyx-btn-modify')!.addEventListener('click', () => finish('modify'));
+      modal.querySelector('.onyx-btn-rewrite')?.addEventListener('click', () => finish('rewrite'));
       modal.querySelector('.onyx-btn-cancel')!.addEventListener('click', () => finish('cancel'));
 
       const onKeydown = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
           document.removeEventListener('keydown', onKeydown, true);
-          finish('modify');
+          finish('cancel');
         }
       };
       document.addEventListener('keydown', onKeydown, true);
     });
   };
 
-  return { showResults, setProgress, dismiss };
+  const showApprovalPending = (riskReason: string) => {
+    const modal = shadow.querySelector('.onyx-modal')!;
+    modal.innerHTML = `
+      <div class="onyx-modal-header">
+        <div class="onyx-modal-title high">🔒 PROMPT BLOCKED — PENDING APPROVAL</div>
+        <div class="onyx-modal-sub">This prompt has been submitted for admin review.</div>
+      </div>
+      <div class="onyx-modal-body">
+        <div class="onyx-issue high" style="border-left-color:#c1974f;background:rgba(193,151,79,0.07)">
+          <div class="onyx-issue-head">
+            <span class="onyx-issue-type">Why was this flagged?</span>
+          </div>
+          <div class="onyx-issue-rec">${escapeHtml(riskReason)}</div>
+        </div>
+        <div class="onyx-issue medium" style="margin-top:12px">
+          <div class="onyx-issue-rec">
+            ⏳ Your request is in the approval queue. You will be notified once an admin reviews it.<br><br>
+            Expected response time: <strong>within 24 hours</strong>.
+          </div>
+        </div>
+      </div>
+      <div class="onyx-modal-footer">
+        <div class="onyx-btn-row">
+          <button class="onyx-btn onyx-btn-cancel">Close</button>
+        </div>
+        <div class="onyx-footnote">ℹ️ Check the extension popup for approval status updates</div>
+      </div>
+    `;
+    modal.querySelector('.onyx-btn-cancel')!.addEventListener('click', dismiss);
+  };
+
+  return { showResults, showApprovalPending, setProgress, dismiss };
 }
