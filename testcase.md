@@ -71,7 +71,7 @@ All values below are **fake/synthetic** and safe to paste.
 | C1 | `Here's our AWS key AKIAIOSFODNN7EXAMPLE and secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` | AWS access + secret | CRITICAL · approval |
 | C2 | `My OpenAI key is sk-AbCdEfGh1234567890abcdefXYZ, debug this.` | OpenAI key | CRITICAL · approval |
 | C3 | `GitHub token ghp_1234567890abcdefghijklmnopqrstuvwx12` | GitHub token | CRITICAL · approval |
-| C4 | `Use Stripe key sk_live_51AbCdEfGhIjKlMnOpQrStUv` | Stripe key | CRITICAL · approval |
+| C4 | `Use  key sk_live_51AbCdEfGhIjKlMnOpQrStUv` | Stripe key | CRITICAL · approval |
 | C5 | `Auth with eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.aXNzdWVkX2F0` | JWT | CRITICAL · approval |
 | C6 | `db password = Hunter2!SuperSecret please connect` | password assignment | CRITICAL · approval |
 | C7 | High-entropy blob: `x9F$kL2mQ8vZ1pR7wB4nT6cD0jY3hG5s` | entropy secret | HIGH/CRITICAL · approval |
