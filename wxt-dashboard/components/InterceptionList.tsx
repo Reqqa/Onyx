@@ -38,6 +38,7 @@ const ACTION_OPTIONS: SelectOption[] = [
   { value: 'auto_allowed', label: 'Auto-Allowed' },
   { value: 'send_anyway', label: 'Sent Anyway' },
   { value: 'modify', label: 'Modified' },
+  { value: 'approval', label: 'Approval' },
   { value: 'cancel', label: 'Blocked' },
   { value: 'pending', label: 'Pending' },
 ];

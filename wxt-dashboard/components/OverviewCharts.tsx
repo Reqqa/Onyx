@@ -38,7 +38,7 @@ const STATUS_COLORS = {
 const ACTION_SERIES: { key: string; label: string; color: string }[] = [
   { key: 'auto_allowed', label: 'Auto-Allowed', color: '#10b981' },
   { key: 'modify', label: 'Modified', color: '#0ea5e9' },
-  { key: 'send_anyway', label: 'Sent Anyway', color: '#ef4444' },
+  { key: 'approval', label: 'Sent Anyway', color: '#ef4444' },
   { key: 'cancel', label: 'Blocked', color: '#94a3b8' },
   { key: 'pending', label: 'Pending', color: '#475569' },
 ];

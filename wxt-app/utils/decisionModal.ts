@@ -2,7 +2,7 @@
 // Shadow-DOM decision modal shown when Onyx intercepts a risky prompt.
 // Resolves with the user's choice so the content script can proceed.
 
-export type UserDecision = 'modify' | 'cancel' | 'rewrite';
+export type UserDecision = 'modify' | 'cancel' | 'rewrite' | 'approval';
 
 export interface ModalIssue {
   type: string;
@@ -175,8 +175,8 @@ const MODAL_CSS = `
   .onyx-btn:active { transform: scale(0.98); }
   .onyx-btn-rewrite { background: var(--onyx-cream); border-color: var(--onyx-cream); }
   .onyx-btn-rewrite:hover { filter: brightness(0.92); }
-  .onyx-btn-modify { background: transparent; color: var(--onyx-cream); border-color: var(--onyx-line); }
-  .onyx-btn-modify:hover { border-color: var(--onyx-cream); }
+  .onyx-btn-approval { background: transparent; color: var(--onyx-cream); border-color: var(--onyx-line); }
+  .onyx-btn-approval:hover { border-color: var(--onyx-cream); }
   .onyx-btn-cancel { background: transparent; color: var(--onyx-dim); border-color: var(--onyx-line); }
   .onyx-btn-cancel:hover { border-color: var(--onyx-cream); color: var(--onyx-cream); }
   .onyx-footnote {
@@ -304,9 +304,11 @@ export function openDecisionModal(): DecisionModalController {
           <div class="onyx-btn-row">
             ${canRewrite ? `<button class="onyx-btn onyx-btn-rewrite">✨ Rewrite</button>` : ''}
             <button class="onyx-btn onyx-btn-cancel">❌ Cancel</button>
+            <button class="onyx-btn onyx-btn-approval">✓ Send for Approval</button>
           </div>
           ${canRewrite ? `<div class="onyx-footnote">✨ Rewrite swaps sensitive data for placeholders (e.g. [EMAIL_1]) — you review before sending. Cancel leaves your prompt untouched so you can edit it yourself.</div>` : ''}
           <div class="onyx-footnote">ℹ️ Your decision will be logged for compliance audit</div>
+
         </div>
       `;
 
@@ -316,7 +318,9 @@ export function openDecisionModal(): DecisionModalController {
       };
 
       modal.querySelector('.onyx-btn-rewrite')?.addEventListener('click', () => finish('rewrite'));
+      modal.querySelector('.onyx-btn-approval')!.addEventListener('click', () => finish('approval'));
       modal.querySelector('.onyx-btn-cancel')!.addEventListener('click', () => finish('cancel'));
+
 
       const onKeydown = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {

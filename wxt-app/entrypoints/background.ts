@@ -834,9 +834,19 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
   try {
     const text: string = message.text || '';
     const fileFindings: Array<{ fileName: string; breaches: any[] }> = message.fileFindings || [];
+    const userId = await getConfiguredUserId();
+    const tabUrl = sender.tab?.url || sender.url;
+    const sourceTool = getCleanDestination(undefined, tabUrl);
 
     // ── Pre-check: if this exact prompt was already approved, skip classification ──
-    const promptExcerpt = text.slice(0, 1000);
+    let promptExcerpt = text.slice(0, 1000);
+    if (!promptExcerpt.trim() && fileFindings.length > 0) {
+      promptExcerpt = fileFindings
+        .map(f => `[${f.fileName}] ${(f.breaches || []).map((b: any) => b.word || b.text).join(', ')}`)
+        .join('\n')
+        .slice(0, 1000);
+    }
+
     const { data: priorApproval } = await supabase
       .from('approval_requests')
       .select('id')
@@ -853,12 +863,7 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
     // ─────────────────────────────────────────────────────────────────────────────
 
     const entities = await runClassificationPipeline(text, requestId, tabId);
-
-    // Sanitized version of the composer text — sensitive spans swapped for
-    // numbered placeholders. Only spans within `text` are replaced, so PDF/file
-    // findings are naturally excluded. Empty string when there's nothing to fix.
     const rewrittenText = rewriteWithPlaceholders(text, entities);
-
     const issues: InterceptIssue[] = entities.map((e: any) => entityToIssue(e));
 
     for (const finding of fileFindings) {
@@ -870,18 +875,19 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
     issues.sort((a, b) => (SEVERITY_ORDER[b.severity] ?? 0) - (SEVERITY_ORDER[a.severity] ?? 0));
 
     const riskLevel = overallRisk(issues);
-    const tabUrl = sender.tab?.url || sender.url;
-    const sourceTool = getCleanDestination(undefined, tabUrl);
-
-    // Derive structured risk metadata
     const requiresApproval = ['HIGH', 'CRITICAL'].includes(riskLevel);
-    const { category: riskCategory, reason: riskReason } = deriveCategoryFromEntities(entities);
+
+    // FIX: Derive risk reason from ALL issues (text + file), not just text entities
+    const allEntitiesForReason = [
+      ...entities,
+      ...fileFindings.flatMap(f => f.breaches || [])
+    ];
+    const { category: riskCategory, reason: riskReason } = deriveCategoryFromEntities(allEntitiesForReason);
     const RISK_NUMERIC: Record<string, number> = { LOW: 15, MEDIUM: 40, HIGH: 65, CRITICAL: 85 };
     const riskScore = RISK_NUMERIC[riskLevel] ?? 15;
 
     reportProgress(tabId, requestId, 'saving_audit_log');
 
-    const userId = await getConfiguredUserId();
     let recordId: string | null = null;
     let approvalId: string | null = null;
     try {
@@ -890,7 +896,7 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
         .insert([{
           user_id: userId,
           source_tool: sourceTool,
-          prompt_excerpt: text.slice(0, 1000),
+          prompt_excerpt: promptExcerpt,
           prompt_length: text.length,
           file_names: fileFindings.map((f) => f.fileName),
           detected_issues: issues,
@@ -921,7 +927,7 @@ async function handleAnalyzePrompt(message: any, sender: any, sendResponse: (r: 
             prompt_interception_id: recordId,
             user_id: userId,
             organization_id: 'default-org',
-            flagged_prompt_excerpt: text.slice(0, 1000),
+            flagged_prompt_excerpt: promptExcerpt,
             risk_score: riskScore,
             risk_category: riskCategory,
             risk_reason: riskReason,
@@ -984,6 +990,64 @@ async function handleLogDecision(message: any, sendResponse: (r: any) => void) {
   }
 }
 
+async function handleRequestApproval(message: any, sendResponse: (r: any) => void) {
+  try {
+    const { recordId } = message;
+    if (!recordId) {
+      sendResponse({ success: false, error: 'recordId required' });
+      return;
+    }
+
+    // Fetch the existing interception record
+    const { data: interception, error: fetchError } = await supabase
+      .from('prompt_interceptions')
+      .select('*')
+      .eq('id', recordId)
+      .single();
+
+    if (fetchError || !interception) {
+      sendResponse({ success: false, error: 'Interception record not found' });
+      return;
+    }
+
+    const userId = await getConfiguredUserId();
+
+    // Create approval request using the same logic as HIGH/CRITICAL
+    const { data: approvalData, error: approvalError } = await supabase
+      .from('approval_requests')
+      .insert([{
+        prompt_interception_id: recordId,
+        user_id: userId,
+        organization_id: 'default-org',
+        flagged_prompt_excerpt: interception.prompt_excerpt,
+        risk_score: interception.risk_classification === 'MEDIUM' ? 40 : 65,
+        risk_category: interception.risk_category,
+        risk_reason: interception.risk_reason,
+        status: 'PENDING',
+      }])
+      .select('id')
+      .single();
+
+    if (approvalError) {
+      console.error('[Onyx DB Error] Approval request creation failed:', approvalError.message);
+      sendResponse({ success: false, error: approvalError.message });
+    } else {
+      const approvalId = approvalData?.id;
+      if (approvalId) {
+        await supabase
+          .from('prompt_interceptions')
+          .update({ approval_id: approvalId })
+          .eq('id', recordId);
+      }
+      console.log(`[Onyx DB] Approval challenged for record ${recordId}.`);
+      sendResponse({ success: true, approvalId });
+    }
+  } catch (err) {
+    console.error('[Onyx Background] REQUEST_APPROVAL error:', err);
+    sendResponse({ success: false, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+
 // ============================================================
 // OFFSCREEN DOCUMENT MANAGEMENT (for PDF parsing via pdf.js)
 // ============================================================
@@ -1026,6 +1090,13 @@ export default defineBackground(() => {
     if (message.type === 'LOG_DECISION') {
       handleLogDecision(message, sendResponse);
       return true; // async response
+    }
+
+
+
+    if (message.type === 'REQUEST_APPROVAL') {
+      handleRequestApproval(message, sendResponse);
+      return true;
     }
 
     if (message.type === 'PREWARM_SESSION') {

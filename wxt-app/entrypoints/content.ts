@@ -322,7 +322,7 @@ export default defineContentScript({
           return;
         }
 
-        // MEDIUM: show modal with Rewrite / Modify / Cancel (no send anyway).
+        // MEDIUM: show modal with Rewrite / Modify / Send for Approval (no send anyway).
         // Rewrite is offered only when the background produced a sanitized
         // version that actually differs from what's in the composer.
         const rewritten = typeof response.rewrittenText === 'string' ? response.rewrittenText : '';
@@ -341,12 +341,25 @@ export default defineContentScript({
             toast.update('Could not rewrite automatically — please edit the prompt manually.', 'ERROR');
           }
           adapter.getComposer()?.focus();
-        } else {
+        } else if (decision === 'cancel') {
           // 'cancel' — dismiss without sending; leave the prompt so the user can
           // edit it manually or abandon it.
           console.log('[Onyx] User cancelled send');
           adapter.getComposer()?.focus();
         }
+        else if (decision === 'approval') {
+          console.log('[Onyx] User chose to challenge for approval');
+          const approvalResponse = await browser.runtime.sendMessage({
+            type: 'REQUEST_APPROVAL',
+            recordId: response.recordId,
+            riskReason: response.riskReason
+          });
+          if (approvalResponse.success) {
+            modal.showApprovalPending(response.riskReason || 'Sensitive content detected.');
+            await logDecision(response.recordId, 'approval');
+          }
+        }
+
       } catch (err) {
         console.error('[Onyx] Flow error:', err);
         modal.dismiss();
