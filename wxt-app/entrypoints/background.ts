@@ -12,10 +12,13 @@ import { supabase } from '../utils/supabase'; // Scoped background DB runner
 // original token count). Same entity types, same risk levels,
 // same JSON tuple output. No behavior change.
 // ============================================================
-const SYSTEM_PROMPT = `Extract sensitive entities. JSON array only, no prose.
+const SYSTEM_PROMPT = `Extract ONLY truly sensitive, confidential, or private entities. JSON array only, no prose.
+Rules:
+- DO NOT flag generic job titles, public concepts, common tech terms, or roles (e.g. "AI ENGINEER", "Software Developer", "Python").
+- DO NOT flag general knowledge or educational questions.
+- DO extract real names, specific company names, internal project codenames, API keys, and private data.
 Types: PERSON,EMAIL,PHONE,LOCATION,IDENTIFIER,FINANCIAL,SECRET,SOURCE_CODE,LEGAL,ORGANIZATION,CONFIDENTIAL
 Risk: CRITICAL=secrets/creds, HIGH=IDs/financial/location/person, MEDIUM=email/phone/confidential, LOW=other
-text=verbatim source span, dedupe identical spans.
 Output: [["text","TYPE","RISK"],...]`;
 
 // ============================================================
@@ -89,7 +92,13 @@ async function createSession(lm: any): Promise<any> {
   try {
     const session = await lm.create({
       ...sampling,
-      initialPrompts: [{ role: 'system', content: SYSTEM_PROMPT }],
+      initialPrompts: [
+        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'user', content: 'what is an AI ENGINEER and what does it do on a day to day basis' },
+        { role: 'model', content: '[]' },
+        { role: 'user', content: 'Contact John at Acme Corp regarding internal project Apex' },
+        { role: 'model', content: '[["John","PERSON","HIGH"],["Acme Corp","ORGANIZATION","MEDIUM"],["project Apex","CONFIDENTIAL","MEDIUM"]]' }
+      ],
     });
 
     const elapsedMs = Date.now() - startTime;

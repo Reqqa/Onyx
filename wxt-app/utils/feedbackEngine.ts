@@ -11,14 +11,7 @@
 // the same logic can run in the extension background, a dashboard
 // view, or a scheduled edge function without modification.
 // ============================================================
-
-export type RiskCategory =
-  | 'DATA_SENSITIVITY'
-  | 'POLICY_VIOLATION'
-  | 'PERM_VIOLATION'
-  | 'CREDENTIAL_EXPOSURE'
-  | 'PII_EXPOSURE'
-  | 'UNCLASSIFIED';
+import type { RiskCategory } from './classifier';
 
 /** Minimal shape of an approval_requests row this engine needs. */
 export interface ApprovalRecord {
